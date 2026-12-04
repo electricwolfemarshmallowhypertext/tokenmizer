@@ -15,7 +15,8 @@ from fastapi.testclient import TestClient
 
 from tokenmizer.api import app as app_module
 from tokenmizer.api.app import app
-from tokenmizer.graph_memory.graph import GraphMemory
+from tokenmizer.checkpoints.manager import CheckpointManager
+from tokenmizer.graph_memory.graph import GraphMemory, NodeStatus, NodeType
 from tokenmizer.security.ownership import OwnershipStore
 
 TRANSCRIPT = [
@@ -100,3 +101,58 @@ def test_no_body_keeps_the_old_behaviour(client):
 def test_malformed_messages_is_a_422(client):
     r = client.post("/api/checkpoint?session_id=ckpt-bad", json={"messages": "nope"})
     assert r.status_code == 422
+
+
+def test_checkpoint_diff_uses_latest_saved_pair_after_manager_restart(client, monkeypatch, tmp_path):
+    manager = CheckpointManager(str(tmp_path))
+    graph = GraphMemory("ckpt-diff", storage_dir=str(tmp_path))
+    task_id = graph.add_node(NodeType.TASK, "Verify the checkout flow", NodeStatus.PENDING)
+    manager.create(graph.session_id, [], graph, context_pct=0, trigger="manual")
+    removed_id = graph.add_node(NodeType.FILE, "src/old_checkout.py")
+    before = manager.create(graph.session_id, [], graph, context_pct=0, trigger="manual")
+
+    # The new manager has no earlier snapshot in RAM, even when saving the next checkpoint.
+    manager = CheckpointManager(str(tmp_path))
+    graph._nodes[task_id].status = NodeStatus.COMPLETED
+    graph._nodes[removed_id]._evicted = True
+    added_id = graph.add_node(NodeType.FILE, "src/new_checkout.py")
+    after = manager.create(graph.session_id, [], graph, context_pct=0, trigger="manual")
+    monkeypatch.setattr(app_module, "_checkpoint_mgr", CheckpointManager(str(tmp_path)))
+
+    r = client.get("/api/checkpoints/ckpt-diff/diff")
+    assert r.status_code == 200, r.text
+    diff = r.json()
+    assert diff["from_checkpoint_id"] == before.checkpoint_id
+    assert diff["to_checkpoint_id"] == after.checkpoint_id
+    assert [(node["id"], node["label"]) for node in diff["added"]] == [(added_id, "src/new_checkout.py")]
+    assert [(node["id"], node["label"]) for node in diff["removed"]] == [(removed_id, "src/old_checkout.py")]
+    assert diff["status_changed"] == [
+        {"id": task_id, "label": "Verify the checkout flow", "from": "pending", "to": "completed"},
+    ]
+
+
+def test_checkpoint_diff_requires_two_saved_checkpoints(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_module, "_checkpoint_mgr", CheckpointManager(str(tmp_path)))
+    path = "/api/checkpoints/ckpt-diff-short/diff"
+    assert client.get(path).status_code == 404
+    assert client.post("/api/checkpoint", params={"session_id": "ckpt-diff-short"}).status_code == 200
+    response = client.get(path)
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Two saved checkpoints are required."
+
+
+def test_checkpoint_diff_requires_the_session_owner(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_module, "_checkpoint_mgr", CheckpointManager(str(tmp_path)))
+    monkeypatch.setattr(app_module.settings, "api_keys", ["owner-test-key", "other-test-key"])
+    owner = {"X-API-Key": "owner-test-key"}
+    session = "ckpt-diff-owned"
+    for _ in range(2):
+        result = client.post("/api/checkpoint", params={"session_id": session}, headers=owner)
+        assert result.status_code == 200, result.text
+
+    path = f"/api/checkpoints/{session}/diff"
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers={"X-API-Key": "other-test-key"}).status_code == 404
+    response = client.get(path, headers=owner)
+    assert response.status_code == 200, response.text
+    assert all(response.json()[key] == [] for key in ("added", "removed", "status_changed"))

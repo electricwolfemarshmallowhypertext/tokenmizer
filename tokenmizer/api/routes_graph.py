@@ -531,6 +531,18 @@ async def list_checkpoints(session_id: str):
     return app_module._checkpoint_mgr.list_checkpoints(session_id)
 
 
+@router.get(
+    "/api/checkpoints/{session_id}/diff",
+    dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)],
+)
+def get_checkpoint_diff(session_id: str):
+    """Show what changed between the session's two latest saved checkpoints."""
+    diff = app_module._checkpoint_mgr.get_latest_diff(session_id)
+    if diff is None:
+        raise HTTPException(status_code=404, detail="Two saved checkpoints are required.")
+    return diff
+
+
 _INVALIDATE_MIN_LABEL_LEN = 3  # matches validator.py's own noise-pattern floor (<=3 chars = noise)
 
 

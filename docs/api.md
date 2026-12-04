@@ -13,6 +13,7 @@ Every HTTP endpoint, every CLI command, and the MCP tools. The endpoint table is
 | `/api/checkpoint` | POST | Manual checkpoint. Optional JSON body `{"messages": [{role, content}, ...]}` is extracted into the graph first, so a checkpoint made outside the proxy (MCP tool, CLI) populates the session |
 | `/api/analyze` | POST | File → token-budgeted digest (CSV/JSON/PDF/Excel/logs/code) |
 | `/api/checkpoints/{id}` | GET | List a session's checkpoints |
+| `/api/checkpoints/{id}/diff` | GET | Compare the two latest saved checkpoints. Returns both checkpoint IDs, added and removed nodes, and status changes with labels. Returns 404 when fewer than two checkpoints exist. |
 | `/api/graph/{id}/viz` | GET | Graph as D3-compatible JSON |
 | `/api/graph/{id}/history` | GET | Graph state at a point in time |
 | `/api/graph/{id}/transitions` | GET | Decision transitions, newest first |
