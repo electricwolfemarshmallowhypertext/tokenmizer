@@ -10,12 +10,14 @@ Invariants every adapter upholds:
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import inspect
 import logging
 import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any
 
 from tokenmizer.core.errors import ProviderError
 from tokenmizer.core.tokenizer import count_messages_tokens, count_tokens
@@ -182,6 +184,9 @@ class BaseProvider(ABC):
     # cannot see the tools for.
     supports_tools: bool = False
     supports_tool_stream: bool = False
+    # Whether image content blocks can be forwarded (see api/app.py
+    # _with_media). Without it they are dropped, and the response says so.
+    supports_images: bool = False
 
     # How long an upstream call may hang before it is abandoned.
     #
@@ -202,6 +207,30 @@ class BaseProvider(ABC):
         self.api_key = api_key
         self.default_model = model
         self._retry_delays = [1.0, 2.0, 4.0]
+
+    def _cached_client(self, factory_key, build):
+        """One SDK client per adapter and event loop, not one per request.
+
+        Every call used to construct a fresh client, which is a fresh
+        connection pool: a TCP and TLS handshake on every request, and a
+        pool that was never closed. Keyed on the SDK class and the timeout
+        so a test that swaps the class, or a changed timeout, builds anew;
+        and held per running event loop, because an async HTTP client is
+        bound to the loop that created it and fails on any other.
+        """
+        import weakref
+        key = (factory_key, self.request_timeout)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return build()
+        cache = self.__dict__.setdefault("_client_cache", weakref.WeakKeyDictionary())
+        cached = cache.get(loop)
+        if cached is None or cached[0] != key:
+            cached = (key, build())
+            cache[loop] = cached
+        return cached[1]
+
 
     @property
     def _timeout_kwargs(self) -> dict:
@@ -232,9 +261,16 @@ class BaseProvider(ABC):
     ) -> LLMResponse:
         model = model or self.default_model
         t0 = time.monotonic()
+        # request_timeout bounds each attempt; this bounds them together.
+        # Four attempts at 120s each was an eight-minute request.
+        budget = self.request_timeout if self.request_timeout and self.request_timeout > 0 else None
 
         for attempt, delay in enumerate([0] + self._retry_delays):
             if delay:
+                if budget is not None and time.monotonic() - t0 + delay >= budget:
+                    raise ProviderError(self.__class__.__name__, "timeout",
+                                        f"retries exhausted the {budget:.0f}s request budget",
+                                        retryable=False)
                 await asyncio.sleep(delay)
             try:
                 resp = await self._call(messages, model, max_tokens, stream, system, **kwargs)
@@ -368,9 +404,47 @@ def _anthropic_input(usage) -> tuple[int, int, int]:
 
 # ── Anthropic ─────────────────────────────────────────────────────────────────
 
+_dropped_anthropic_params: set[str] = set()
+
+
+def _anthropic_sampling(kwargs: dict, method) -> dict:
+    """Sampling params in Anthropic's shape, limited to what `method` (the
+    installed SDK's messages.create or messages.stream) accepts.
+
+    anthropic 2.x removed `temperature` and `top_p` from both methods, and
+    any pyproject floor (>=0.30) installs it: every request from a client
+    that set either one failed in the SDK with "unexpected keyword
+    argument" before anything was sent, and came back as a 502. They are
+    dropped instead, with one log line each. Where the SDK still takes
+    `temperature`, it is clamped to Anthropic's 0-1 (OpenAI clients send
+    up to 2, which the API rejects).
+    """
+    out = _sampling(kwargs)
+    if "stop" in out:
+        out["stop_sequences"] = _as_stop_list(out.pop("stop"))
+    try:
+        params = inspect.signature(method).parameters
+        accepts_any = any(p.kind is p.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params, accepts_any = {}, True  # type: ignore[assignment]
+    for name in ("temperature", "top_p"):
+        if name not in out:
+            continue
+        if not accepts_any and name not in params:
+            out.pop(name)
+            if name not in _dropped_anthropic_params:
+                _dropped_anthropic_params.add(name)
+                logger.warning("The installed anthropic SDK has no `%s` parameter; "
+                               "it is dropped from requests to Anthropic.", name)
+        elif name == "temperature":
+            out[name] = min(max(out[name], 0.0), 1.0)
+    return out
+
+
 class AnthropicProvider(BaseProvider):
 
     supports_tools = True
+    supports_images = True
     # text_stream carries only text, so the raw event stream is read
     # instead: content_block_start(tool_use) then input_json_delta. See
     # chat_stream.
@@ -378,6 +452,11 @@ class AnthropicProvider(BaseProvider):
 
     def __init__(self, api_key: str, model: str = "claude-sonnet-4-6"):
         super().__init__(api_key, model)
+
+    def _client(self, sdk):
+        return self._cached_client(
+            sdk.AsyncAnthropic,
+            lambda: sdk.AsyncAnthropic(api_key=self.api_key, **self._timeout_kwargs))
 
     @staticmethod
     def _tool_params(kwargs: dict) -> dict:
@@ -395,10 +474,9 @@ class AnthropicProvider(BaseProvider):
         try:
             import anthropic
         except ImportError:
-            raise ImportError("pip install anthropic")
+            raise ImportError("pip install anthropic") from None
 
-        client = anthropic.AsyncAnthropic(api_key=self.api_key,
-                                          **self._timeout_kwargs)
+        client = self._client(anthropic)
 
         # Separate system messages from conversation
         sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
@@ -409,10 +487,8 @@ class AnthropicProvider(BaseProvider):
         system_text = "\n\n".join(sys_parts) if sys_parts else None
 
         try:
-            kwargs_clean = _sampling(kwargs)
-            # Anthropic SDK uses `stop_sequences`, not OpenAI's `stop`
-            if "stop" in kwargs_clean:
-                kwargs_clean["stop_sequences"] = _as_stop_list(kwargs_clean.pop("stop"))
+            kwargs_clean = _anthropic_sampling(
+                kwargs, client.messages.stream if stream else client.messages.create)
             if system_text:
                 kwargs_clean["system"] = _anthropic_system_param(system_text, model)
             kwargs_clean.update(self._tool_params(kwargs))
@@ -443,8 +519,7 @@ class AnthropicProvider(BaseProvider):
                                    cache_write_tokens=write,
                                    output_tokens=final.usage.output_tokens,
                                    model=model, provider="anthropic",
-                                   finish_reason=(finish_reason(final.stop_reason, calls)
-                                                  if calls else final.stop_reason or "stop"),
+                                   finish_reason=finish_reason(final.stop_reason, calls),
                                    tool_calls=calls)
 
             resp = await client.messages.create(
@@ -460,15 +535,23 @@ class AnthropicProvider(BaseProvider):
                 output_tokens=resp.usage.output_tokens,
                 model=model,
                 provider="anthropic",
-                finish_reason=(finish_reason(resp.stop_reason, calls)
-                               if calls else resp.stop_reason or "stop"),
+                # Mapped, always. This used to pass Anthropic's own word
+                # through when there were no tool calls, so an OpenAI
+                # client was told "end_turn" or "max_tokens" and its
+                # `finish_reason == "length"` truncation check never fired.
+                finish_reason=finish_reason(resp.stop_reason, calls),
                 tool_calls=calls,
             )
         except anthropic.RateLimitError as e:
-            raise ProviderError("anthropic", "rate_limit", str(e), retryable=True, retry_after=60.0)
+            raise ProviderError("anthropic", "rate_limit", str(e), retryable=True, retry_after=60.0) from e
         except anthropic.APIStatusError as e:
-            retryable = e.status_code in (500, 502, 503, 529)
-            raise ProviderError("anthropic", f"http_{e.status_code}", str(e), retryable=retryable)
+            retryable = e.status_code in (408, 409, 500, 502, 503, 504, 529)
+            raise ProviderError("anthropic", f"http_{e.status_code}", str(e), retryable=retryable) from e
+        except anthropic.APIConnectionError as e:
+            # Includes APITimeoutError. A dropped connection or a timeout
+            # fell through to the base class's catch-all and was marked
+            # permanent, so the one failure most worth retrying never was.
+            raise ProviderError("anthropic", "connection", str(e), retryable=True) from e
 
     async def chat_stream(self, messages: list[dict], model: str = "",
                           max_tokens: int = 4096, system: str = "", **kwargs):
@@ -476,19 +559,16 @@ class AnthropicProvider(BaseProvider):
         try:
             import anthropic
         except ImportError:
-            raise ImportError("pip install anthropic")
+            raise ImportError("pip install anthropic") from None
         model = model or self.default_model
-        client = anthropic.AsyncAnthropic(api_key=self.api_key,
-                                          **self._timeout_kwargs)
+        client = self._client(anthropic)
 
         sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
         if system:
             sys_parts.insert(0, system)
         conv = _mark_history_cacheable(
             anthropic_messages(conversation_messages(messages)))
-        kwargs_clean = _sampling(kwargs)
-        if "stop" in kwargs_clean:
-            kwargs_clean["stop_sequences"] = _as_stop_list(kwargs_clean.pop("stop"))
+        kwargs_clean = _anthropic_sampling(kwargs, client.messages.stream)
         kwargs_clean.update(self._tool_params(kwargs))
         if sys_parts:
             # Same cacheability rule as the non-streaming path — this used
@@ -520,10 +600,10 @@ class AnthropicProvider(BaseProvider):
                     if kind == "content_block_start":
                         block = getattr(event, "content_block", None)
                         if getattr(block, "type", "") == "tool_use":
-                            idx = len(ordinal)
-                            ordinal[getattr(event, "index", 0)] = idx
+                            slot = len(ordinal)
+                            ordinal[getattr(event, "index", 0)] = slot
                             yield {"tool_calls": [{
-                                "index": idx,
+                                "index": slot,
                                 "id": getattr(block, "id", "") or "",
                                 "type": "function",
                                 "function": {"name": getattr(block, "name", "") or "",
@@ -545,10 +625,17 @@ class AnthropicProvider(BaseProvider):
                                 "function": {
                                     "arguments": getattr(delta, "partial_json", "") or ""},
                             }]}
+                    elif kind == "message_delta":
+                        reason = getattr(getattr(event, "delta", None), "stop_reason", None)
+                        # Only truncation is reported: "stop" is what the
+                        # proxy says anyway, and tool calls announce
+                        # themselves.
+                        if finish_reason(reason, []) == "length":
+                            yield {"finish_reason": "length"}
         except anthropic.RateLimitError as e:
-            raise ProviderError("anthropic", "rate_limit", str(e), retryable=True)
+            raise ProviderError("anthropic", "rate_limit", str(e), retryable=True) from e
         except anthropic.APIStatusError as e:
-            raise ProviderError("anthropic", f"http_{e.status_code}", str(e), retryable=False)
+            raise ProviderError("anthropic", f"http_{e.status_code}", str(e), retryable=False) from e
 
 
 # ── OpenAI ────────────────────────────────────────────────────────────────────
@@ -581,38 +668,68 @@ class OpenAIProvider(BaseProvider):
     # through, streamed or not.
     supports_tools = True
     supports_tool_stream = True
+    # Image blocks pass through in the same shape. Subclasses whose API has
+    # no vision input set this back to False.
+    supports_images = True
 
     def __init__(self, api_key: str, model: str = "gpt-4o",
-                 base_url: Optional[str] = None):
+                 base_url: str | None = None):
         super().__init__(api_key, model)
         self._base_url = base_url
+
+    def _client(self, sdk_class):
+        return self._cached_client(sdk_class, lambda: sdk_class(
+            api_key=self.api_key,
+            **({"base_url": self._base_url} if self._base_url else {}),
+            **self._timeout_kwargs,
+        ))
+
+    # OpenAI's reasoning families. They reject `max_tokens` outright and
+    # take `max_completion_tokens`; everything else on this API, and every
+    # compatible server, still takes `max_tokens`.
+    _COMPLETION_LIMIT_MODELS = re.compile(r"^(?:o\d|gpt-5)", re.IGNORECASE)
+
+    def _limit_kwargs(self, model: str, max_tokens: int) -> dict:
+        """The output limit under the name this model accepts.
+
+        The proxy accepts `max_completion_tokens` from the client and then
+        sent `max_tokens` upstream regardless, so o-series and gpt-5 models
+        answered every request with a 400. Only OpenAI itself (no custom
+        base_url on this exact adapter) gets the new name: DeepSeek,
+        Mistral, Grok and OpenRouter subclass this and take `max_tokens`.
+        """
+        name = (model or "").rsplit("/", 1)[-1]
+        if type(self) is OpenAIProvider and self._COMPLETION_LIMIT_MODELS.match(name):
+            return {"max_completion_tokens": max_tokens}
+        return {"max_tokens": max_tokens}
 
     async def _call(self, messages, model, max_tokens, stream, system, **kwargs) -> LLMResponse:
         try:
             from openai import AsyncOpenAI
         except ImportError:
-            raise ImportError("pip install openai")
+            raise ImportError("pip install openai") from None
 
-        client = AsyncOpenAI(
-            api_key=self.api_key,
-            **({"base_url": self._base_url} if self._base_url else {}),
-            **self._timeout_kwargs,
-        )
+        client = self._client(AsyncOpenAI)
 
         all_messages = messages[:]
         if system:
             all_messages = [{"role": "system", "content": system}] + all_messages
+        limit = self._limit_kwargs(model, max_tokens)
 
         try:
             sampling = _sampling(kwargs)  # OpenAI SDK accepts temperature/top_p/stop natively
             sampling.update(tool_kwargs(kwargs))  # tools/tool_choice pass through as-is
+            # response_format, seed, penalties... — see app._PASSTHROUGH_FIELDS
+            sampling.update(kwargs.get("openai_extra") or {})
             if stream:
                 full_text = ""
                 input_tokens = count_messages_tokens(all_messages, model)
                 async for chunk in await client.chat.completions.create(
-                    model=model, messages=all_messages, max_tokens=max_tokens,
-                    stream=True, **sampling
+                    model=model, messages=all_messages, stream=True,
+                    **limit, **sampling
                 ):
+                    if not chunk.choices:
+                        continue
                     delta = chunk.choices[0].delta.content or ""
                     full_text += delta
                 return LLMResponse(text=full_text,
@@ -621,14 +738,24 @@ class OpenAIProvider(BaseProvider):
                                    model=model, provider="openai")
 
             resp = await client.chat.completions.create(
-                model=model, messages=all_messages, max_tokens=max_tokens, **sampling
+                model=model, messages=all_messages, **limit, **sampling
             )
             choice = resp.choices[0]
             calls = normalize_tool_calls(getattr(choice.message, "tool_calls", None))
+            text = choice.message.content or ""
+            # `usage` is optional on servers that only resemble this API
+            # (vLLM, LM Studio, some gateways). Reading it unguarded turned
+            # a successful completion into a 502.
+            usage = getattr(resp, "usage", None)
+            details = getattr(usage, "prompt_tokens_details", None)
+            cached = getattr(details, "cached_tokens", 0) if details is not None else 0
             return LLMResponse(
-                text=choice.message.content or "",
-                input_tokens=resp.usage.prompt_tokens,
-                output_tokens=resp.usage.completion_tokens,
+                text=text,
+                input_tokens=(usage.prompt_tokens if usage is not None
+                              else count_messages_tokens(all_messages, model)),
+                output_tokens=(usage.completion_tokens if usage is not None
+                               else count_tokens(text, model)),
+                cache_read_tokens=cached if isinstance(cached, int) else 0,
                 model=model,
                 provider="openai",
                 finish_reason=finish_reason(choice.finish_reason, calls),
@@ -636,7 +763,7 @@ class OpenAIProvider(BaseProvider):
             )
         except Exception as e:
             raise ProviderError("openai", "api_error", str(e),
-                                retryable=_openai_error_is_retryable(e))
+                                retryable=_openai_error_is_retryable(e)) from e
 
     async def chat_stream(self, messages: list[dict], model: str = "",
                           max_tokens: int = 4096, system: str = "", **kwargs):
@@ -645,20 +772,18 @@ class OpenAIProvider(BaseProvider):
         try:
             from openai import AsyncOpenAI
         except ImportError:
-            raise ImportError("pip install openai")
+            raise ImportError("pip install openai") from None
         model = model or self.default_model
-        client = AsyncOpenAI(
-            api_key=self.api_key,
-            **({"base_url": self._base_url} if self._base_url else {}),
-            **self._timeout_kwargs,
-        )
+        client = self._client(AsyncOpenAI)
         all_messages = messages[:]
         if system:
             all_messages = [{"role": "system", "content": system}] + all_messages
         try:
             stream = await client.chat.completions.create(
-                model=model, messages=all_messages, max_tokens=max_tokens,
-                stream=True, **_sampling(kwargs), **tool_kwargs(kwargs),
+                model=model, messages=all_messages, stream=True,
+                **self._limit_kwargs(model, max_tokens),
+                **_sampling(kwargs), **tool_kwargs(kwargs),
+                **(kwargs.get("openai_extra") or {}),
             )
             async for chunk in stream:
                 if not chunk.choices:
@@ -674,15 +799,19 @@ class OpenAIProvider(BaseProvider):
                 calls = getattr(delta, "tool_calls", None)
                 if calls:
                     yield {"tool_calls": [_stream_tool_call_delta(tc) for tc in calls]}
+                reason = getattr(chunk.choices[0], "finish_reason", None)
+                if finish_reason(reason, []) == "length":
+                    yield {"finish_reason": "length"}
         except Exception as e:
             raise ProviderError(self.__class__.__name__.lower().replace("provider", ""),
                                 "api_error", str(e),
-                                retryable=_openai_error_is_retryable(e))
+                                retryable=_openai_error_is_retryable(e)) from e
 
 
 # ── DeepSeek ──────────────────────────────────────────────────────────────────
 
 class DeepSeekProvider(OpenAIProvider):
+    supports_images = False
     def __init__(self, api_key: str, model: str = "deepseek-chat"):
         super().__init__(api_key, model, base_url="https://api.deepseek.com/v1")
         self.default_model = model
@@ -744,9 +873,11 @@ class CohereProvider(BaseProvider):
         try:
             import cohere
         except ImportError:
-            raise ImportError("pip install cohere")
+            raise ImportError("pip install cohere") from None
 
-        client = cohere.AsyncClientV2(api_key=self.api_key)
+        client = self._cached_client(cohere.AsyncClientV2, lambda: cohere.AsyncClientV2(
+            api_key=self.api_key, **self._timeout_kwargs))
+
 
         all_messages = messages[:]
         if system:
@@ -757,13 +888,19 @@ class CohereProvider(BaseProvider):
                                      messages=cohere_messages(all_messages),
                                      max_tokens=max_tokens,
                                      **self._chat_kwargs(kwargs))
-            text = resp.message.content[0].text if resp.message.content else ""
+            # Every text item, not only the first: a reply can carry
+            # several, and a non-text item first made [0].text raise.
+            text = "".join(getattr(c, "text", "") or "" for c in (resp.message.content or [])
+                           if getattr(c, "type", "text") == "text")
             calls = normalize_tool_calls(getattr(resp.message, "tool_calls", None))
             usage = resp.usage
             return LLMResponse(
                 text=text,
-                input_tokens=usage.tokens.input_tokens if usage else count_messages_tokens(all_messages),
-                output_tokens=usage.tokens.output_tokens if usage else count_tokens(text),
+                # Cohere reports counts as floats (6.0); clients read ints.
+                input_tokens=int(usage.tokens.input_tokens) if usage and usage.tokens
+                else count_messages_tokens(all_messages),
+                output_tokens=int(usage.tokens.output_tokens) if usage and usage.tokens
+                else count_tokens(text),
                 model=model,
                 provider="cohere",
                 finish_reason=finish_reason(getattr(resp, "finish_reason", None), calls),
@@ -780,7 +917,7 @@ class CohereProvider(BaseProvider):
             # ("too many requests") was marked NOT retryable when it should
             # have been.
             raise ProviderError("cohere", "api_error", str(e),
-                                retryable=bool(_RETRYABLE_TEXT.search(str(e))))
+                                retryable=bool(_RETRYABLE_TEXT.search(str(e)))) from e
 
     async def chat_stream(self, messages: list[dict], model: str = "",
                           max_tokens: int = 4096, system: str = "", **kwargs):
@@ -792,10 +929,12 @@ class CohereProvider(BaseProvider):
         try:
             import cohere
         except ImportError:
-            raise ImportError("pip install cohere")
+            raise ImportError("pip install cohere") from None
 
         model = model or self.default_model
-        client = cohere.AsyncClientV2(api_key=self.api_key)
+        client = self._cached_client(cohere.AsyncClientV2, lambda: cohere.AsyncClientV2(
+            api_key=self.api_key, **self._timeout_kwargs))
+
         all_messages = messages[:]
         if system:
             all_messages = [{"role": "system", "content": system}] + all_messages
@@ -806,6 +945,10 @@ class CohereProvider(BaseProvider):
                                         max_tokens=max_tokens,
                                         **self._chat_kwargs(kwargs))
             async for event in stream:
+                delta = getattr(event, "delta", None)
+                ended = str(getattr(delta, "finish_reason", "") or "")
+                if ended.upper() == "MAX_TOKENS":
+                    yield {"finish_reason": "length"}
                 mapped = cohere_stream_event(event)
                 if not mapped:
                     continue
@@ -815,7 +958,7 @@ class CohereProvider(BaseProvider):
                     yield mapped
         except Exception as e:
             raise ProviderError("cohere", "api_error", str(e),
-                                retryable=bool(_RETRYABLE_TEXT.search(str(e))))
+                                retryable=bool(_RETRYABLE_TEXT.search(str(e)))) from e
 
 
 # ── Gemini ───────────────────────────────────────────────────────────────────
@@ -866,12 +1009,15 @@ class GeminiProvider(BaseProvider):
     # The SDK carries function_call parts on the streamed chunks, so a
     # streamed tool request does not have to fall back to a buffered call.
     supports_tool_stream = True
+    # Base64 images go as inline_data (see tools.gemini_parts); they were
+    # dropped before, with a warning, though Gemini reads images.
+    supports_images = True
 
     def __init__(self, api_key: str, model: str = "gemini-1.5-pro"):
         super().__init__(api_key, model)
 
     def _config_kwargs(self, kwargs: dict, max_tokens: int,
-                       system_instruction: Optional[str]) -> dict:
+                       system_instruction: str | None) -> dict:
         """Everything that goes into GenerateContentConfig. Shared so the
         streaming path cannot drift from the non-streaming one, which is
         how it lost temperature/top_p/stop the last time."""
@@ -894,18 +1040,23 @@ class GeminiProvider(BaseProvider):
                 gen_kw["tool_config"] = config
         return gen_kw
 
+    def _client(self, genai):
+        """A client with this provider's request timeout, in milliseconds
+        as the SDK takes it. None is the SDK's own default (no timeout)."""
+        timeout = self.request_timeout
+        http_options = ({"timeout": int(timeout * 1000)}
+                        if timeout and timeout > 0 else None)
+        return self._cached_client(genai.Client, lambda: genai.Client(
+            api_key=self.api_key, http_options=http_options))
+
     async def _call(self, messages, model, max_tokens, stream, system, **kwargs) -> LLMResponse:
         try:
             from google import genai
             from google.genai import types
         except ImportError:
-            raise ImportError("pip install google-genai")
+            raise ImportError("pip install google-genai") from None
 
-        client = genai.Client(
-            api_key=self.api_key,
-            **({"http_options": {"timeout": int(self.request_timeout * 1000)}}
-               if self.request_timeout and self.request_timeout > 0 else {}),
-        )
+        client = self._client(genai)
 
         # Extract system prompt
         sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
@@ -946,7 +1097,12 @@ class GeminiProvider(BaseProvider):
             usage = resp.usage_metadata
             if usage is not None and usage.prompt_token_count:
                 input_tokens = usage.prompt_token_count
-                output_tokens = usage.candidates_token_count
+                # Absent when the model returned no candidate (a blocked
+                # or empty response): count what came back rather than
+                # pass None on as a token count.
+                output_tokens = (usage.candidates_token_count
+                                 if usage.candidates_token_count is not None
+                                 else count_tokens(text, model))
             else:
                 input_tokens = count_messages_tokens(conversation, model)
                 output_tokens = count_tokens(text, model)
@@ -963,7 +1119,7 @@ class GeminiProvider(BaseProvider):
             )
         except Exception as e:
             raise ProviderError("gemini", "api_error", str(e),
-                                retryable=_gemini_error_is_retryable(e))
+                                retryable=_gemini_error_is_retryable(e)) from e
 
     async def chat_stream(self, messages: list[dict], model: str = "",
                           max_tokens: int = 4096, system: str = "", **kwargs):
@@ -976,14 +1132,10 @@ class GeminiProvider(BaseProvider):
             from google import genai
             from google.genai import types
         except ImportError:
-            raise ImportError("pip install google-genai")
+            raise ImportError("pip install google-genai") from None
 
         model = model or self.default_model
-        client = genai.Client(
-            api_key=self.api_key,
-            **({"http_options": {"timeout": int(self.request_timeout * 1000)}}
-               if self.request_timeout and self.request_timeout > 0 else {}),
-        )
+        client = self._client(genai)
 
         sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
         if system:
@@ -1018,9 +1170,12 @@ class GeminiProvider(BaseProvider):
                         for i, c in enumerate(calls)
                     ]}
                     emitted += len(calls)
+                reason = str(getattr(candidates[0], "finish_reason", "") or "")
+                if "MAX_TOKENS" in reason.upper():
+                    yield {"finish_reason": "length"}
         except Exception as e:
             raise ProviderError("gemini", "api_error", str(e),
-                                retryable=_gemini_error_is_retryable(e))
+                                retryable=_gemini_error_is_retryable(e)) from e
 
 
 # ── Ollama (local) ────────────────────────────────────────────────────────────
@@ -1034,56 +1189,109 @@ class OllamaProvider(BaseProvider):
     # buffered non-streaming call to get them.
     supports_tool_stream = True
 
+    # Context window requested from Ollama, in tokens. Ollama's own default
+    # is small (2,048 or 4,096 tokens depending on the version) and a longer
+    # prompt is not refused — its START is dropped, which for a chat is the
+    # system prompt and the oldest turns, and for extraction is the
+    # instructions. 0 leaves Ollama's default. Set from settings.ollama_num_ctx.
+    num_ctx: int = 8192
+
+    def _http_client(self, httpx):
+        """Reused per event loop (see BaseProvider._cached_client)."""
+        return self._cached_client(httpx.AsyncClient, lambda: httpx.AsyncClient(
+            timeout=self.request_timeout or None))
+
     def __init__(self, model: str = "llama3", base_url: str = "http://localhost:11434"):
         super().__init__(api_key="", model=model)
         self._base_url = base_url.rstrip("/")
 
-    async def _call(self, messages, model, max_tokens, stream, system, **kwargs) -> LLMResponse:
-        try:
-            import httpx
-        except ImportError:
-            raise ImportError("pip install httpx")
-
-        all_messages = messages[:]
-        if system:
-            all_messages = [{"role": "system", "content": system}] + all_messages
-
+    def _options(self, max_tokens: int, kwargs: dict) -> dict:
+        """Ollama `options`, shared by both paths so they cannot drift."""
         s = _sampling(kwargs)
-        options = {"num_predict": max_tokens}
+        options: dict[str, Any] = {"num_predict": max_tokens}
+        if self.num_ctx and self.num_ctx > 0:
+            options["num_ctx"] = self.num_ctx
         if "temperature" in s:
             options["temperature"] = s["temperature"]
         if "top_p" in s:
             options["top_p"] = s["top_p"]
         if "stop" in s:
             options["stop"] = _as_stop_list(s["stop"])
-        payload = {"model": model, "messages": ollama_messages(all_messages),
-                   "stream": False, "options": options}
+        return options
+
+    @staticmethod
+    def _structured(payload: dict, model: str, kwargs: dict) -> dict:
+        """Add constrained JSON output and the thinking switch when asked.
+
+        `json_schema` makes Ollama constrain decoding to that schema, so a
+        small model cannot answer with prose or a broken object. `think`
+        (False for extraction) turns off a reasoning model's visible
+        thinking, which otherwise spends the output budget and minutes of
+        CPU before the JSON starts. Sent only to models that think: older
+        Ollama versions and non-thinking models reject the field.
+        """
+        from tokenmizer.providers.ollama_models import is_thinking_model
+        if kwargs.get("json_schema"):
+            payload["format"] = kwargs["json_schema"]
+        if kwargs.get("think") is not None and is_thinking_model(model):
+            payload["think"] = bool(kwargs["think"])
+        return payload
+
+    async def _call(self, messages, model, max_tokens, stream, system, **kwargs) -> LLMResponse:
+        try:
+            import httpx
+        except ImportError:
+            raise ImportError("pip install httpx") from None
+
+        all_messages = messages[:]
+        if system:
+            all_messages = [{"role": "system", "content": system}] + all_messages
+
+        options = self._options(max_tokens, kwargs)
+        payload = self._structured(
+            {"model": model, "messages": ollama_messages(all_messages),
+             "stream": False, "options": options}, model, kwargs)
         tk = tool_kwargs(kwargs)
         if tk.get("tools"):
             # Ollama takes OpenAI-shaped declarations; it has no
             # tool_choice, so "none"/"required" cannot be enforced here.
             payload["tools"] = tk["tools"]
 
-        async with httpx.AsyncClient(timeout=self.request_timeout or None) as client:
-            try:
+        client = self._http_client(httpx)
+        try:
+            r = await client.post(f"{self._base_url}/api/chat", json=payload)
+            if ("format" in payload or "think" in payload) and r.status_code == 400:
+                # An Ollama too old for structured output or the
+                # thinking switch: ask again without them. The prompt
+                # still asks for JSON, and the reply is parsed leniently.
+                logger.info("Ollama rejected format/think (%s); retrying without them",
+                            r.text[:120])
+                payload.pop("format", None)
+                payload.pop("think", None)
                 r = await client.post(f"{self._base_url}/api/chat", json=payload)
-                r.raise_for_status()
-                data = r.json()
-                message = data.get("message", {})
-                text = message.get("content", "") or ""
-                calls = ollama_tool_calls(message.get("tool_calls"))
-                return LLMResponse(
-                    text=text,
-                    input_tokens=data.get("prompt_eval_count", count_messages_tokens(all_messages)),
-                    output_tokens=data.get("eval_count", count_tokens(text)),
-                    model=model,
-                    provider="ollama",
-                    finish_reason=finish_reason(data.get("done_reason"), calls),
-                    tool_calls=calls,
-                )
-            except Exception as e:
-                raise ProviderError("ollama", "api_error", str(e),
-                                    retryable=_ollama_error_is_retryable(e))
+            r.raise_for_status()
+            data = r.json()
+            if data.get("error"):
+                raise ProviderError("ollama", "api_error", str(data["error"]),
+                                    retryable=False)
+            message = data.get("message", {})
+            text = message.get("content", "") or ""
+            calls = ollama_tool_calls(message.get("tool_calls"))
+            return LLMResponse(
+                text=text,
+                input_tokens=data.get("prompt_eval_count", count_messages_tokens(all_messages)),
+                output_tokens=data.get("eval_count", count_tokens(text)),
+                model=model,
+                provider="ollama",
+                finish_reason=finish_reason(data.get("done_reason"), calls),
+                tool_calls=calls,
+            )
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError("ollama", "api_error", str(e),
+                                retryable=_ollama_error_is_retryable(e)) from e
+
 
     async def chat_stream(self, messages: list[dict], model: str = "",
                           max_tokens: int = 4096, system: str = "", **kwargs):
@@ -1095,17 +1303,9 @@ class OllamaProvider(BaseProvider):
         all_messages = messages[:]
         if system:
             all_messages = [{"role": "system", "content": system}] + all_messages
-        # Same option mapping as _call(): the streaming path dropped
-        # temperature/top_p/stop on the floor, so a client got different
-        # sampling depending on whether it asked for a stream.
-        s = _sampling(kwargs)
-        options = {"num_predict": max_tokens}
-        if "temperature" in s:
-            options["temperature"] = s["temperature"]
-        if "top_p" in s:
-            options["top_p"] = s["top_p"]
-        if "stop" in s:
-            options["stop"] = _as_stop_list(s["stop"])
+        # Same options as _call() — the streaming path once dropped
+        # temperature/top_p/stop on the floor. See _options.
+        options = self._options(max_tokens, kwargs)
         payload = {"model": model, "messages": ollama_messages(all_messages),
                    "stream": True, "options": options}
         tk = tool_kwargs(kwargs)
@@ -1114,37 +1314,46 @@ class OllamaProvider(BaseProvider):
             # that asked for tools AND a stream got a model that could not
             # see them — the same silent drop the non-streaming path had.
             payload["tools"] = tk["tools"]
+        client = self._http_client(httpx)
         try:
-            async with httpx.AsyncClient(timeout=self.request_timeout or None) as client:
-                async with client.stream("POST", f"{self._base_url}/api/chat",
-                                         json=payload) as r:
-                    r.raise_for_status()
-                    async for line in r.aiter_lines():
-                        if not line.strip():
-                            continue
-                        data = _json.loads(line)
-                        message = data.get("message", {}) or {}
-                        chunk = message.get("content", "")
-                        if chunk:
-                            yield chunk
-                        # Ollama sends finished calls on one message rather
-                        # than fragments, so each becomes a single delta
-                        # carrying the whole arguments string. The proxy
-                        # assembles by index either way.
-                        calls = ollama_tool_calls(message.get("tool_calls"))
-                        if calls:
-                            yield {"tool_calls": [
-                                {"index": i, "id": c["id"], "type": "function",
-                                 "function": dict(c["function"])}
-                                for i, c in enumerate(calls)
-                            ]}
-                        if data.get("done"):
-                            break
+            async with client.stream("POST", f"{self._base_url}/api/chat",
+                                     json=payload) as r:
+                r.raise_for_status()
+                async for line in r.aiter_lines():
+                    if not line.strip():
+                        continue
+                    data = _json.loads(line)
+                    # A failure after the stream started (the model
+                    # runner crashing, out of memory) arrives as an
+                    # {"error": ...} line. It was skipped, so the
+                    # client got the text so far as a finished answer.
+                    if data.get("error"):
+                        raise ProviderError("ollama", "api_error", str(data["error"]),
+                                            retryable=False)
+                    message = data.get("message", {}) or {}
+                    chunk = message.get("content", "")
+                    if chunk:
+                        yield chunk
+                    # Ollama sends finished calls on one message rather
+                    # than fragments, so each becomes a single delta
+                    # carrying the whole arguments string. The proxy
+                    # assembles by index either way.
+                    calls = ollama_tool_calls(message.get("tool_calls"))
+                    if calls:
+                        yield {"tool_calls": [
+                            {"index": i, "id": c["id"], "type": "function",
+                             "function": dict(c["function"])}
+                            for i, c in enumerate(calls)
+                        ]}
+                    if data.get("done"):
+                        if finish_reason(data.get("done_reason"), []) == "length":
+                            yield {"finish_reason": "length"}
+                        break
         except ProviderError:
             raise
         except Exception as e:
             raise ProviderError("ollama", "api_error", str(e),
-                                retryable=_ollama_error_is_retryable(e))
+                                retryable=_ollama_error_is_retryable(e)) from e
 
 
 # ── Registry ──────────────────────────────────────────────────────────────────
@@ -1186,26 +1395,79 @@ def _warn_on_model_provider_mismatch(provider: str, model: str) -> None:
             return
 
 
-def build_provider(settings, model: Optional[str] = None) -> BaseProvider:
+# The SDK each provider's adapter imports on first use, and the pip extra that
+# installs it. Ollama speaks plain HTTP and needs none; DeepSeek, Mistral, Grok
+# and OpenRouter use the OpenAI SDK.
+_PROVIDER_SDK = {
+    "anthropic": ("anthropic", "anthropic"),
+    "claude": ("anthropic", "anthropic"),
+    "openai": ("openai", "openai"),
+    "gpt": ("openai", "openai"),
+    "deepseek": ("openai", "openai"),
+    "mistral": ("openai", "openai"),
+    "grok": ("openai", "openai"),
+    "openrouter": ("openai", "openai"),
+    "gemini": ("google.genai", "gemini"),
+    "cohere": ("cohere", "cohere"),
+}
+
+
+def missing_provider_sdk(provider: str) -> str | None:
+    """The install command if `provider`'s SDK is not importable, else None.
+
+    A plain `pip install tokenmizer` has no provider SDK, and the adapters
+    import theirs on the first request, so the first chat call failed with
+    the cause only in the server log. This answers the question at startup
+    and when a request fails, without importing the SDK (which can be slow).
+    """
+    entry = _PROVIDER_SDK.get((provider or "").lower())
+    if entry is None:
+        return None
+    module, extra = entry
+    try:
+        found = importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):   # a parent package (google) is absent
+        found = False
+    return None if found else f'pip install "tokenmizer[{extra}]"'
+
+
+_SETTINGS_DEFAULT_MODEL = "claude-sonnet-4-6"   # Settings.default_model's default
+
+
+def build_provider(settings, model: str | None = None,
+                   provider: str | None = None) -> BaseProvider:
+
     """Build the correct provider from settings. `model` overrides
-    settings.default_model on the same provider (used by the extraction
-    pass when graph_checkpoint.extraction_model pins one)."""
-    provider = settings.provider.lower()
+    settings.default_model, and `provider` settings.provider (both used by
+    the extraction pass when graph_checkpoint pins them)."""
+    provider = (provider or settings.provider).lower()
     key = settings.get_api_key_for_provider(provider)
     model = model or settings.default_model
+    # default_model's own default is a Claude model. With provider: ollama
+    # (or gemini, deepseek...) and no default_model set, that name was sent
+    # to a server that has never heard of it. Fall back to the provider's
+    # own default instead — but only for the untouched default; a model the
+    # operator chose is always used as given.
+    if provider not in ("anthropic", "claude", "openrouter") \
+            and model == _SETTINGS_DEFAULT_MODEL:
+        model = ""
+
     _warn_on_model_provider_mismatch(provider, model)
+    openai_base = (getattr(settings, "openai_base_url", "") or "").strip() or None
+    ollama_base = (getattr(settings, "ollama_base_url", "") or "").strip()
 
     mapping = {
         "anthropic": lambda: AnthropicProvider(key, model),
         "claude": lambda: AnthropicProvider(key, model),
-        "openai": lambda: OpenAIProvider(key, model),
-        "gpt": lambda: OpenAIProvider(key, model),
+        "openai": lambda: OpenAIProvider(key, model or "gpt-4o", base_url=openai_base),
+        "gpt": lambda: OpenAIProvider(key, model or "gpt-4o", base_url=openai_base),
         "deepseek": lambda: DeepSeekProvider(key, model or "deepseek-chat"),
         "mistral": lambda: MistralProvider(key, model or "mistral-large-latest"),
         "grok": lambda: GrokProvider(key, model or "grok-3"),
         "cohere": lambda: CohereProvider(key, model or "command-r-plus"),
         "gemini": lambda: GeminiProvider(key, model or "gemini-1.5-pro"),
-        "ollama": lambda: OllamaProvider(model or "llama3"),
+        "ollama": lambda: OllamaProvider(
+            model or "llama3", **({"base_url": ollama_base} if ollama_base else {})),
         "openrouter": lambda: OpenRouterProvider(key, model),
     }
 
@@ -1213,6 +1475,8 @@ def build_provider(settings, model: Optional[str] = None) -> BaseProvider:
         raise ValueError(f"Unknown provider: {provider!r}. Valid: {list(mapping)}")
 
     instance = mapping[provider]()
+    if isinstance(instance, OllamaProvider):
+        instance.num_ctx = getattr(settings, "ollama_num_ctx", instance.num_ctx)
     # request_timeout is a Settings field (config/settings.py), not read
     # from the environment here — getattr covers a caller that passes
     # something settings-shaped without it, falling back to the class

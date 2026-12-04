@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import errno
 import logging
+import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -65,6 +66,15 @@ class LockUnavailable(Exception):
     """The lock could not be acquired within the timeout."""
 
 
+# Windows treats these as devices whatever follows the first dot, so a lock
+# file named `con.<hash>.lock` is not a file there.
+_WINDOWS_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
 def _safe_name(session_id: str) -> str:
     """Filesystem-safe lock filename for a session.
 
@@ -72,10 +82,15 @@ def _safe_name(session_id: str) -> str:
     NULs, or be long enough to blow the filename limit. Anything outside
     a conservative allowlist is replaced, and a hash suffix keeps two
     different ids from colliding onto one lock file after sanitising
-    (which would make two unrelated sessions block each other).
+    (which would make two unrelated sessions block each other). A result
+    that is a Windows device name (`con`, `nul`, `com1`, ...) gets a
+    leading underscore; the hash suffix keeps it distinct from a session
+    that is really named `_con`.
     """
     import hashlib
     cleaned = "".join(c if (c.isalnum() or c in "-_") else "_" for c in session_id)[:64]
+    if cleaned.upper() in _WINDOWS_DEVICE_NAMES:
+        cleaned = "_" + cleaned
     digest = hashlib.sha256(session_id.encode()).hexdigest()[:12]
     return f"{cleaned}.{digest}.lock"
 
@@ -115,7 +130,7 @@ def session_lock(storage_dir, session_id: str, timeout: float = 10.0):
                 if _HAVE_FCNTL:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 elif _HAVE_MSVCRT:  # pragma: no cover — Windows
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
                 else:  # pragma: no cover — neither primitive
                     logger.warning(
                         "No file-locking primitive on this platform; "
@@ -124,6 +139,14 @@ def session_lock(storage_dir, session_id: str, timeout: float = 10.0):
                     yield False
                     return
                 acquired = True
+                # Record use. The sweep removes files untouched for a
+                # month, and nothing ever wrote to one after creating it,
+                # so a session created long ago but used today looked
+                # stale and could lose its lock file mid-use.
+                try:
+                    os.utime(lock_path, None)
+                except OSError:
+                    pass
                 break
             except OSError as e:
                 if e.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
@@ -144,7 +167,7 @@ def session_lock(storage_dir, session_id: str, timeout: float = 10.0):
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
                 elif _HAVE_MSVCRT:  # pragma: no cover — Windows
                     fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
             except OSError as e:
                 logger.error("Failed to release lock for %s: %s", session_id, e)
         try:
@@ -221,7 +244,7 @@ def sweep_stale_locks(storage_dir, max_age: float = STALE_LOCK_AGE_SECONDS) -> i
                 if _HAVE_FCNTL:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 elif _HAVE_MSVCRT:  # pragma: no cover — Windows
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
                 else:  # pragma: no cover
                     return removed
             except OSError:
@@ -234,7 +257,7 @@ def sweep_stale_locks(storage_dir, max_age: float = STALE_LOCK_AGE_SECONDS) -> i
 
             # Windows: release, then delete after the handle is closed.
             try:  # pragma: no cover — Windows
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
             except OSError:
                 pass
         finally:

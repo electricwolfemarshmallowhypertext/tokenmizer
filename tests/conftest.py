@@ -1,5 +1,18 @@
+import atexit
 import os
+import shutil
+import tempfile
 from unittest.mock import patch
+
+# Every test run gets its own storage directory, set before anything reads
+# settings. The default is ./checkpoints in the repository, which every run
+# shared: sessions, ownership rows and analytics accumulated across runs,
+# and once a hundred older sessions existed, tests that list "the caller's
+# sessions" found theirs pushed off the list and failed on their own.
+if "TOKENMIZER_GRAPH_CHECKPOINT__STORAGE_DIR" not in os.environ:
+    _STORAGE = tempfile.mkdtemp(prefix="tokenmizer-tests-")
+    os.environ["TOKENMIZER_GRAPH_CHECKPOINT__STORAGE_DIR"] = _STORAGE
+    atexit.register(shutil.rmtree, _STORAGE, True)
 
 import pytest
 
@@ -46,7 +59,7 @@ def set_test_env():
 @pytest.fixture(autouse=True)
 def _fresh_rate_limit_buckets():
     """Every TestClient request in the suite comes from one address and hits
-    one process-global token bucket (60/min, burst 10). The suite as a
+    one process-global token bucket (600/min, burst 100 by default). The suite as a
     whole makes more requests than that, so which test got the 429 depended
     on file order and on how many proxy tests the suite had gained since
     the last time someone noticed. Buckets are reset per test; the limiter

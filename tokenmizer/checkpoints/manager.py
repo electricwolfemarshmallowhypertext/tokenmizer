@@ -10,14 +10,15 @@ Key fixes over V3:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import sqlite3
@@ -44,6 +45,7 @@ class Checkpoint:
     resume_full: str               # ~600 tokens — deep resume
     model: str = ""
     next_action: str = ""
+    graph_state_hash: str = ""
 
     @property
     def resume_tokens(self) -> int:
@@ -88,7 +90,7 @@ class CheckpointManager:
         # snapshot per distinct session for the life of the process.
         # Losing an entry only costs diff fidelity for one checkpoint
         # (it reports every node as "added"), never any stored data.
-        self._prev_snapshots: "OrderedDict[str, dict]" = OrderedDict()
+        self._prev_snapshots: OrderedDict[str, dict] = OrderedDict()
 
     _MAX_PREV_SNAPSHOTS = 500
 
@@ -97,6 +99,23 @@ class CheckpointManager:
         self._prev_snapshots.move_to_end(session_id)
         while len(self._prev_snapshots) > self._MAX_PREV_SNAPSHOTS:
             self._prev_snapshots.popitem(last=False)
+
+    @staticmethod
+    def graph_state_hash(graph: GraphMemory) -> str:
+        """Identity of the graph state represented by a checkpoint."""
+        from tokenmizer.graph_memory.persistence import _serialize_state
+
+        nodes, edges = _serialize_state(graph)
+        state = {
+            "nodes": nodes,
+            "edges": edges,
+            "transitions": sorted(
+                json.dumps(asdict(transition), sort_keys=True, default=str)
+                for transition in graph._transitions
+            ),
+        }
+        payload = json.dumps(state, sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def _safe_init_db(self) -> None:
         """Initialize DB, quarantining a corrupt file if necessary.
@@ -195,7 +214,12 @@ class CheckpointManager:
         next_action = ""
         for msg in reversed(messages):
             if msg.get("role") == "user":
-                next_action = msg.get("content", "")[:200]
+                from tokenmizer.graph_memory.helpers import _content_to_text
+                from tokenmizer.security.redaction import redact
+                # Stored memory is redacted in full (emails included), even
+                # when the copy sent to the provider was not. Content may be
+                # a block list or None, not only a string.
+                next_action = redact(_content_to_text(msg.get("content")))[:200]
                 break
 
         # Build tiered resume blocks
@@ -217,6 +241,7 @@ class CheckpointManager:
             resume_full=resume_full,
             model=model,
             next_action=next_action,
+            graph_state_hash=self.graph_state_hash(graph),
         )
 
         self._save(ckpt)
@@ -373,7 +398,7 @@ class CheckpointManager:
 
         done_tasks = self._live_nodes(graph, NodeType.TASK,
                                       statuses={NodeStatus.COMPLETED})
-        done_tasks.sort(key=lambda x: x.updated_at, reverse=True)
+        done_tasks.sort(key=lambda x: x.recency(), reverse=True)
         if done_tasks:
             parts.append("Recently completed: " + " | ".join(t.label for t in done_tasks[:6]))
 
@@ -437,6 +462,7 @@ class CheckpointManager:
                             "resume_full": ckpt.resume_full,
                             "model": ckpt.model,
                             "next_action": ckpt.next_action,
+                            "graph_state_hash": ckpt.graph_state_hash,
                         }),
                     ),
                 )
@@ -450,7 +476,19 @@ class CheckpointManager:
                 f"session {ckpt.session_id}: {e}"
             ) from e
 
-    def get_latest(self, session_id: str) -> Optional[Checkpoint]:
+    def delete_session(self, session_id: str) -> int:
+        """Delete every checkpoint of one session. Returns how many."""
+        self._prev_snapshots.pop(session_id, None)
+        conn = self._db_connect()
+        try:
+            n = conn.execute("DELETE FROM checkpoints WHERE session_id=?",
+                             (session_id,)).rowcount
+            conn.commit()
+        finally:
+            conn.close()
+        return n
+
+    def get_latest(self, session_id: str) -> Checkpoint | None:
         try:
             conn = self._db_connect()
             try:
@@ -518,4 +556,5 @@ class CheckpointManager:
             resume_full=data.get("resume_full", ""),
             model=data.get("model", ""),
             next_action=data.get("next_action", ""),
+            graph_state_hash=data.get("graph_state_hash", ""),
         )

@@ -22,7 +22,8 @@ class _Bucket:
 class RateLimiter:
     """
     Per-client token-bucket rate limiter.
-    Default: 60 requests/minute per API key (or IP if no key).
+    Default: 60 requests/minute per client address (see app._rate_limit_key);
+    configured by `rate_limit:` in settings.
 
     Usage:
         limiter = RateLimiter(rate=60, per_seconds=60, burst=10)
@@ -45,7 +46,7 @@ class RateLimiter:
         # OrderedDict, not defaultdict: iteration order tracks LRU
         # (touched-most-recently moves to the end), which is what makes
         # the hard-cap eviction below O(1) rather than a sort.
-        self._buckets: "OrderedDict[str, _Bucket]" = OrderedDict()
+        self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
         self._lock = asyncio.Lock()
         # Cleanup: evict stale buckets every 5 minutes
         self._last_cleanup = time.monotonic()

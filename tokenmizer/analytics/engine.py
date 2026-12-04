@@ -19,10 +19,10 @@ import json
 import logging
 import sqlite3
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List
 
 logger = logging.getLogger(__name__)
 
@@ -61,12 +61,44 @@ _COST_PER_1K = {
     "deepseek":  (0.0014, 0.0028),
     "mistral":   (0.002,  0.006),
     "default":   (0.003,  0.015),
+    # Local inference: nothing billed, so nothing to save in dollars.
+    "ollama":    (0.0,    0.0),
 }
 
 
-def _cost(input_tokens: int, output_tokens: int, provider: str) -> float:
+# Local inference has no per-token bill. Ollama fell through to "default"
+# and was reported as costing Claude Sonnet's price.
+_ZERO_COST_PROVIDERS = frozenset({"ollama"})
+
+
+def _configured_pricing() -> dict:
+    try:
+        from tokenmizer.config.settings import get_settings
+        return get_settings().pricing or {}
+    except Exception:
+        return {}
+
+
+def _rates(provider: str, model: str = "") -> tuple[float, float]:
+    """(input, output) USD per 1K tokens: configured pricing by the longest
+    substring of the model name, then by provider, then the built-in
+    per-provider estimate."""
+    provider = (provider or "").lower()
+    if provider in _ZERO_COST_PROVIDERS:
+        return (0.0, 0.0)
+    pricing = {k.lower(): v for k, v in _configured_pricing().items()}
+    name = (model or "").lower()
+    for key in sorted(pricing, key=len, reverse=True):
+        if key and key in name and len(pricing[key]) == 2:
+            return float(pricing[key][0]), float(pricing[key][1])
+    if provider in pricing and len(pricing[provider]) == 2:
+        return float(pricing[provider][0]), float(pricing[provider][1])
+    return _COST_PER_1K.get(provider, _COST_PER_1K["default"])
+
+
+def _cost(input_tokens: int, output_tokens: int, provider: str, model: str = "") -> float:
     """Estimated USD cost, charging input and output at their own rates."""
-    in_rate, out_rate = _COST_PER_1K.get(provider.lower(), _COST_PER_1K["default"])
+    in_rate, out_rate = _rates(provider, model)
     return (input_tokens / 1000) * in_rate + (output_tokens / 1000) * out_rate
 
 
@@ -82,7 +114,7 @@ class AnalyticsRecord:
     tokens_saved: int
     latency_ms: float
     cache_hit: bool
-    layer_savings: Dict[str, int] = field(default_factory=dict)
+    layer_savings: dict[str, int] = field(default_factory=dict)
 
 
 class AnalyticsEngine:
@@ -115,13 +147,13 @@ class AnalyticsEngine:
         # Rows written but not yet flushed. Bounded by flush frequency, not
         # by request volume — flush() is called on the proxy's existing
         # periodic timer and at shutdown.
-        self._pending: List[AnalyticsRecord] = []
-        self._records: List[AnalyticsRecord] = []
-        self._by_provider: Dict[str, List[AnalyticsRecord]] = defaultdict(list)
+        self._pending: list[AnalyticsRecord] = []
+        self._records: list[AnalyticsRecord] = []
+        self._by_provider: dict[str, list[AnalyticsRecord]] = defaultdict(list)
         # Provider counts must survive record trimming — a total that
         # silently decreases as old records age out is worse than no
         # total at all.
-        self._provider_totals: Dict[str, int] = defaultdict(int)
+        self._provider_totals: dict[str, int] = defaultdict(int)
         self._total_requests = 0
         # Silent failures (checkpoint save, graph
         # eviction persist, Redis write, AND background LLM extraction
@@ -133,17 +165,23 @@ class AnalyticsEngine:
         # buried in a log line. Dict key is `persist_failures` for API
         # stability even though it now covers a slightly broader category
         # than literal persistence (see record_silent_failure docstring).
-        self._persist_failures: Dict[str, int] = defaultdict(int)
+        self._persist_failures: dict[str, int] = defaultdict(int)
         # Work dropped on purpose to stay inside a limit — see record_shed.
-        self._shed: Dict[str, int] = defaultdict(int)
+        self._shed: dict[str, int] = defaultdict(int)
 
         if self._db_path is not None:
             self._init_db()
+        # Re-checked: a failed _init_db() disables persistence by setting
+        # _db_path to None, and _load() then opened sqlite3.connect("None") —
+        # a database file literally named "None" in the working directory.
+        if self._db_path is not None:
             self._load()
 
     # ── Durability ───────────────────────────────────────────────────────────
 
     def _connect(self) -> sqlite3.Connection:
+        if self._db_path is None:
+            raise RuntimeError("analytics persistence is disabled")
         conn = sqlite3.connect(str(self._db_path), timeout=5.0)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -160,9 +198,11 @@ class AnalyticsEngine:
         must degrade to the previous in-memory behaviour rather than fail a
         request, so every path here is best-effort and says so in the log.
         """
+        if self._db_path is None:
+            return
         try:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS requests (
                         timestamp REAL NOT NULL,
@@ -192,7 +232,7 @@ class AnalyticsEngine:
         """Restore the retained window and the lifetime counters."""
         cutoff = time.time() - self.MAX_RECORD_AGE_SECONDS
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 rows = conn.execute(
                     "SELECT timestamp, session_id, provider, model, "
                     "input_tokens_original, input_tokens_sent, output_tokens, "
@@ -237,7 +277,7 @@ class AnalyticsEngine:
             return True
         batch, self._pending = self._pending, []
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 conn.executemany(
                     "INSERT INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     [(r.timestamp, r.session_id, r.provider, r.model,
@@ -260,6 +300,25 @@ class AnalyticsEngine:
                          len(self._pending), e)
             return False
 
+    def forget_session(self, session_id: str) -> int:
+        """Unlink `session_id` from its request rows: the counts stay (the
+        totals must not move) and the id is cleared. Returns rows changed."""
+        n = 0
+        for rec in self._records + self._pending:
+            if rec.session_id == session_id:
+                rec.session_id = ""  # matches a row read back with NULL
+                n += 1
+        if self._db_path is not None:
+            try:
+                with closing(self._connect()) as conn, conn:
+                    n = max(n, conn.execute(
+                        "UPDATE requests SET session_id=NULL WHERE session_id=?",
+                        (session_id,)).rowcount)
+            except Exception as e:
+                logger.warning("Could not unlink session %r from analytics: %s",
+                               session_id, e)
+        return n
+
     def record_silent_failure(self, source: str) -> None:
         """Track a failure that would otherwise be invisible outside debug
         logs — persistence (checkpoint save, graph eviction, Redis write)
@@ -272,7 +331,7 @@ class AnalyticsEngine:
         self._persist_failures[source] += 1
 
     @property
-    def persist_failures(self) -> Dict[str, int]:
+    def persist_failures(self) -> dict[str, int]:
         return dict(self._persist_failures)
 
     def record_shed(self, source: str) -> None:
@@ -287,7 +346,7 @@ class AnalyticsEngine:
         self._shed[source] += 1
 
     @property
-    def shed(self) -> Dict[str, int]:
+    def shed(self) -> dict[str, int]:
         return dict(self._shed)
 
     def record(
@@ -301,7 +360,7 @@ class AnalyticsEngine:
         tokens_saved: int,
         latency_ms: float,
         cache_hit: bool,
-        layer_savings: Dict[str, int] | None = None,
+        layer_savings: dict[str, int] | None = None,
     ) -> None:
         r = AnalyticsRecord(
             timestamp=time.time(),
@@ -350,10 +409,12 @@ class AnalyticsEngine:
             else:
                 del self._by_provider[prov]
 
-    def _period_stats(self, cutoff: float) -> PeriodStats:
+    def _period_stats(self, cutoff: float, scope=None) -> PeriodStats:
         stats = PeriodStats()
         for r in self._records:
             if r.timestamp < cutoff:
+                continue
+            if scope is not None and r.session_id not in scope:
                 continue
             stats.requests += 1
             stats.tokens_saved += r.tokens_saved
@@ -362,8 +423,10 @@ class AnalyticsEngine:
             # intelligence and cache all reduce the prompt), so they are
             # priced at the input rate rather than a blend that silently
             # inflated them with output pricing.
-            stats.cost_saved += _cost(r.tokens_saved, 0, r.provider)
-            stats.cost_actual += _cost(r.input_tokens_sent, r.output_tokens, r.provider)
+            # Negative when the proxy added more than it removed: the
+            # estimate says so rather than reporting a saving.
+            stats.cost_saved += _cost(r.tokens_saved, 0, r.provider, r.model)
+            stats.cost_actual += _cost(r.input_tokens_sent, r.output_tokens, r.provider, r.model)
         return stats
 
     @property
@@ -378,9 +441,11 @@ class AnalyticsEngine:
     def monthly(self) -> PeriodStats:
         return self._period_stats(time.time() - 30 * 86_400)
 
-    def layer_breakdown(self) -> Dict[str, int]:
-        totals: Dict[str, int] = defaultdict(int)
+    def layer_breakdown(self, scope=None) -> dict[str, int]:
+        totals: dict[str, int] = defaultdict(int)
         for r in self._records:
+            if scope is not None and r.session_id not in scope:
+                continue
             for layer, saved in r.layer_savings.items():
                 totals[layer] += saved
         return dict(totals)
@@ -391,20 +456,38 @@ class AnalyticsEngine:
         if d.requests == 0:
             suggestions.append("No requests yet — start sending requests to see analytics.")
             return suggestions
-        if d.tokens_saved == 0:
+        if d.tokens_saved < 0:
+            suggestions.append(
+                "Requests sent today were larger than the client's own requests "
+                f"({-d.tokens_saved} tokens net). On short sessions the proxy's additions "
+                "outweigh what it removes; check terse_output.min_max_tokens and the "
+                "'added_by_proxy' line in layer_breakdown.")
+        elif d.tokens_saved == 0:
             suggestions.append("Enable compression in tokenmizer.yaml to start saving tokens.")
         breakdown = self.layer_breakdown()
         if breakdown.get("cache", 0) == 0:
             suggestions.append("Semantic cache has no hits yet — similar queries will be cached automatically.")
         return suggestions
 
-    def summary(self) -> dict:
-        d, w, m = self.daily, self.weekly, self.monthly
+    def summary(self, scope=None) -> dict:
+        """Savings figures. `scope`, a set of session ids, limits them to
+        those sessions — how one tenant is shown its own numbers and not
+        the whole deployment's."""
+        now = time.time()
+        d = self._period_stats(now - 86_400, scope)
+        w = self._period_stats(now - 7 * 86_400, scope)
+        m = self._period_stats(now - 30 * 86_400, scope)
+        if scope is None:
+            total, by_provider = self._total_requests, dict(self._provider_totals)
+        else:
+            mine = [r for r in self._records if r.session_id in scope]
+            total = len(mine)
+            by_provider = dict(Counter(r.provider for r in mine))
         return {
             # Lifetime count, not len(self._records) — that would silently
-            # shrink as old records are trimmed.
-            "total_requests": self._total_requests,
-            "retained_records": len(self._records),
+            # shrink as old records are trimmed. Scoped: retained records.
+            "total_requests": total,
+            "retained_records": len(self._records) if scope is None else total,
             "daily": {
                 "requests": d.requests,
                 "tokens_saved": d.tokens_saved,
@@ -423,8 +506,11 @@ class AnalyticsEngine:
                 "savings_pct": round(m.savings_pct, 1),
                 "cost_saved_usd": round(m.cost_saved, 4),
             },
-            "layer_breakdown": self.layer_breakdown(),
-            "by_provider": dict(self._provider_totals),
+            "layer_breakdown": self.layer_breakdown(scope),
+            # Prices are per-provider defaults unless `pricing` is set; the
+            # USD figures are estimates, not an invoice.
+            "cost_is_estimate": True,
+            "by_provider": by_provider,
             "suggestions": self.generate_suggestions(),
             # persistence failures (checkpoint/graph/redis writes that
             # silently failed) are now visible here instead of only in logs.

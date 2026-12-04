@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tokenmizer"
-version = "0.5.4"
+version = "0.6.1"
 description = "Graph-backed checkpoint and resume for LLM sessions. An OpenAI-compatible proxy that remembers decisions across context limits."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -39,6 +39,10 @@ dependencies = [
     "rich>=13.7.0",
     "tiktoken>=0.7.0",
     "pyyaml>=6.0.1",
+    # Not used directly: httpx and the provider SDKs verify TLS against it.
+    # Floor set past PYSEC-2026-4320 (a root whose intermediates' keys were
+    # compromised), so a fresh install cannot resolve to an affected bundle.
+    "certifi>=2026.10.19",
 ]
 
 [project.optional-dependencies]
@@ -51,7 +55,9 @@ cohere = ["cohere>=5.5.0"]
 cache = ["sentence-transformers>=3.0.0", "numpy>=1.26.0"]
 
 # File intelligence extras (better PDF/Excel support)
-files = ["pypdf>=4.0.0", "openpyxl>=3.1.0"]
+# pypdf parses PDFs users paste or upload. 6.21.2 fixes a run of crafted-PDF
+# denial-of-service bugs (infinite loops, unbounded memory) in 6.17-6.21.1.
+files = ["pypdf>=6.21.2", "openpyxl>=3.1.0"]
 
 # ML compression (much better than heuristic-only)
 compression = ["llmlingua>=0.2.0"]
@@ -64,7 +70,9 @@ compression = ["llmlingua>=0.2.0"]
 redis = ["redis>=5.0.0"]
 
 # Observability
-observability = ["prometheus-client>=0.20.0", "opentelemetry-sdk>=1.25.0", "opentelemetry-api>=1.25.0"]
+# opentelemetry-api floor: CVE-2026-114603, quadratic-time parsing of an
+# inbound `tracestate` header (one request can hold a worker for seconds).
+observability = ["prometheus-client>=0.20.0", "opentelemetry-sdk>=1.45.1", "opentelemetry-api>=1.45.1"]
 
 # Framework adapters under examples/ (langchain_memory.py,
 # langgraph_checkpointer.py). Not a runtime dependency of the proxy or of
@@ -79,6 +87,7 @@ dev = [
     "pytest-cov>=5.0.0",
     "httpx>=0.27.0",
     "ruff>=0.5.0",
+    "mypy>=1.10.0",
     "anthropic>=0.30.0",
     "openai>=1.35.0",
     "google-genai>=1.0.0",
@@ -134,7 +143,10 @@ line-length = 100
 target-version = "py310"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I"]
+# E/F/W/I: style, errors, imports. B: bugbear (exception chaining, loop
+# variables, zip length). UP: modern syntax for the 3.10 floor. PLE: errors
+# such as invisible characters in source. RUF100: no stale noqa comments.
+select = ["E", "F", "W", "I", "B", "UP", "PLE", "RUF100"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
@@ -142,6 +154,19 @@ ignore = ["E501"]
 # imports with progress output so each section runs and reports even if
 # a later import is unavailable. Restructuring it would defeat the point.
 "scripts/run_stdlib_tests.py" = ["E402"]
+
+[tool.mypy]
+# Checked in CI over the package. Third-party SDKs (anthropic, openai,
+# google-genai, cohere, sentence-transformers, llmlingua) are optional and
+# imported lazily, so their absence must not fail the check.
+python_version = "3.10"
+# The same answer on every CI runner: on Windows, fcntl has no attributes
+# and msvcrt has them, so per-platform checking disagrees with itself.
+platform = "linux"
+ignore_missing_imports = true
+# Not warn_unused_ignores: whether an ignore on an optional SDK import is
+# "unused" depends on which SDKs the checking machine has installed.
+files = ["tokenmizer"]
 
 [tool.coverage.run]
 source = ["tokenmizer"]

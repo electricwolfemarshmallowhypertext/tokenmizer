@@ -1,7 +1,7 @@
 """TokenMizer configuration — Pydantic Settings with env var support."""
 from __future__ import annotations
 
-from typing import List, Literal, Union
+from typing import Literal
 
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -21,13 +21,13 @@ class CompressionSettings(BaseModel):
     enabled: bool = True
     engine: Literal["llmlingua2", "heuristic", "none"] = "heuristic"
     ratio: float = Field(default=0.5, ge=0.1, le=1.0)
-    min_tokens_to_compress: int = 300
+    min_tokens_to_compress: int = Field(default=300, ge=0)
 
 
 class MemorySettings(BaseModel):
     enabled: bool = True
-    max_tokens_before_summary: int = 4000
-    recent_turns_verbatim: int = 10
+    max_tokens_before_summary: int = Field(default=4000, ge=0)
+    recent_turns_verbatim: int = Field(default=10, ge=0)
     # Hold the windowing cut still between cuts instead of sliding it one
     # turn per request, so the provider's prompt cache can serve the
     # history. Sends more tokens (the verbatim tail grows back to the
@@ -59,16 +59,64 @@ class MemorySettings(BaseModel):
     # again. The index goes in the frozen bridge, so it is billed once per
     # cut and read from the provider's cache after. 0 leaves it out.
     tool_index_tokens: int = Field(default=1500, ge=0)
+    # Keep the turns windowing drops, verbatim, in storage_dir.
+    #
+    # The graph remembers what the extractor has a node type for. A figure,
+    # a snippet, an exact error string or a constraint stated in passing has
+    # none, and before this it left the session permanently at the first
+    # cut. Archived turns are already redacted, are searched by keyword on
+    # each later turn, and the best match is quoted back when the question
+    # is clearly about it — so a windowed session can still answer "what
+    # was the exact timeout we set?". Deleted with the session.
+    archive_dropped_turns: bool = True
+    # Ceiling, in tokens, on the verbatim excerpt quoted back from the
+    # archive on a turn that asks about it. 0 archives without recalling.
+    recall_excerpt_tokens: int = Field(default=300, ge=0)
 
 
 class GraphCheckpointSettings(BaseModel):
     enabled: bool = True
     trigger_at_percent: float = Field(default=0.85, ge=0.5, le=0.99)
     storage_dir: str = "./checkpoints"
-    max_resume_tokens: int = 400
-    use_llm_extraction: bool = False  # set True for 80%+ recall (needs API key, ~$0.001/turn)
-    extraction_model: str = ""        # leave empty = auto-pick cheapest model for your provider
-    min_confidence: float = 0.65      # minimum validation confidence threshold
+    max_resume_tokens: int = Field(default=400, ge=1)
+    # True = a background extraction call runs each turn. With
+    # extraction_provider empty it goes to the SAME provider and model you
+    # chat with, so its cost is comparable to a chat turn's input, not a
+    # cheap-model fraction of it.
+    use_llm_extraction: bool = False
+    # Where LLM extraction runs, separately from chat. Empty = the chat
+    # provider. "ollama" runs it on a local model: nothing the session says
+    # leaves the machine for extraction, and it costs nothing per call, while
+    # chat can stay on whichever provider answers best. Any other provider
+    # name uses that provider's key.
+    extraction_provider: Literal["", "anthropic", "claude", "openai", "gpt", "deepseek",
+                                 "mistral", "grok", "cohere", "gemini", "ollama",
+                                 "openrouter"] = ""
+    # The extraction model. Empty = the chat model on the same provider.
+    # With extraction_provider: ollama, "auto" (or empty) picks the best
+    # installed model — see providers/ollama_models.py, and rank what you
+    # have with `python -m benchmarks.extraction_models`.
+    extraction_model: str = ""
+    # Seconds one extraction call may take. Separate from request_timeout
+    # because a local model on a CPU is slow and extraction runs in the
+    # background, where waiting costs no one a response.
+    extraction_timeout: float = Field(default=300.0, gt=0)
+    # Output-token budget for the LLM extraction call. A model that reasons
+    # before it answers spends part of this on reasoning, so a budget sized
+    # for the JSON alone can be exhausted before the JSON is complete; raise
+    # it if the log reports a truncated extraction reply.
+    extraction_max_tokens: int = Field(default=2048, ge=256, le=16384)
+    # Validation score a candidate node needs to be written to the graph
+    # (graph_memory/validator.py). Higher keeps fewer, surer nodes.
+    min_confidence: float = Field(default=0.65, ge=0.0, le=1.0)
+    # Node cap per session. Over it, pruning moves the least important
+    # resolved nodes to cold storage (graph_pruned) — kept, searchable and
+    # restorable, just no longer ranked. Active decisions, open errors,
+    # work in progress, goals and schemas are never moved, whatever the
+    # count. Was a hard-coded 200, sized for a storage layout that rewrote
+    # the whole graph on every turn; per-row storage made that cost
+    # irrelevant.
+    max_nodes: int = Field(default=500, ge=50)
     # Blend embedding similarity into GraphMemory.query(), the ranker that
     # decides which nodes get injected into the prompt each turn.
     #
@@ -78,7 +126,7 @@ class GraphCheckpointSettings(BaseModel):
     # The pair once quoted here — recall@6 85% keyword vs 92% with
     # embeddings — came from a 13-case eval, where one question flipping
     # moves the headline by 8 points. That eval is now 40 cases and
-    # keyword ranking scores 88% on it; the 92% figure has NOT been
+    # keyword ranking scores 95% on it; the 92% figure has NOT been
     # re-measured against it and must not be quoted (docs/roadmap.md and
     # README.md say the same, and this comment used to contradict them).
     #
@@ -96,7 +144,7 @@ class GraphCheckpointSettings(BaseModel):
     #
     #   "auto" (the default) — on when the model is actually loadable, off
     #                          otherwise. Measured on the retrieval eval:
-    #                          keyword ranking gets recall@6 88% over 40
+    #                          keyword ranking gets recall@6 95% over 40
     #                          paraphrased questions, and the misses are
     #                          exactly the paraphrases embeddings exist
     #                          for. A capability that is present should not
@@ -109,7 +157,7 @@ class GraphCheckpointSettings(BaseModel):
     # the weights are present. sentence-transformers ships no weights, so
     # "installed" and "loadable" are different questions on an air-gapped
     # host or behind an egress proxy.
-    semantic_retrieval: Union[bool, Literal["auto"]] = "auto"
+    semantic_retrieval: bool | Literal["auto"] = "auto"
     # Rank a principal's OTHER sessions' nodes alongside the current
     # session's when building retrieval results (Memory.search() and the
     # proxy's context-injection step) — see graph_memory/cross_session.py.
@@ -151,28 +199,32 @@ class RoutingSettings(BaseModel):
     simple_model: str = "claude-haiku-4-5"
     medium_model: str = "claude-sonnet-4-6"
     complex_model: str = "claude-sonnet-4-6"
-    complexity_threshold: float = 0.6
+    complexity_threshold: float = Field(default=0.6, ge=0.0, le=1.0)
 
 
 class CacheSettings(BaseModel):
     enabled: bool = True
-    similarity_threshold: float = 0.92
-    ttl_seconds: int = 3600
-    max_size: int = 10_000
+    # Below ~0.9 a merely related prompt is answered with another prompt's
+    # cached reply, so the floor keeps it a near-duplicate test. Unbounded,
+    # -1 matched everything and 1.5 silently disabled the layer.
+    similarity_threshold: float = Field(default=0.92, ge=0.5, le=1.0)
+    ttl_seconds: int = Field(default=3600, ge=1)
+    # 0 made the first write spin forever in the eviction loop.
+    max_size: int = Field(default=10_000, ge=1)
     # A cap on ENTRIES is not a cap on memory. An entry holds a full LLM
     # response, and 10,000 of those at 60 KB each is 600 MB resident with
     # nothing in the process to stop it — the operator sees
     # "utilization_pct: 100" and no indication that it means a gigabyte.
     # Both bounds are enforced; whichever binds first wins.
-    max_bytes: int = 256 * 1024 * 1024
+    max_bytes: int = Field(default=256 * 1024 * 1024, ge=1024)
     # One pathological response must not be able to spend the whole
     # budget. Above this an answer is served but not remembered.
-    max_entry_bytes: int = 1024 * 1024
+    max_entry_bytes: int = Field(default=1024 * 1024, ge=1)
     # The semantic layer is an O(n) Python loop over the cache on every
     # MISS, which is the request path. Scanning the most recent N is a
     # bound on the worst case; the entries it skips are the coldest ones,
     # which are also the least likely to match.
-    max_semantic_scan: int = 2_000
+    max_semantic_scan: int = Field(default=2_000, ge=0)
     # "session" (default): every cached prompt is scoped to its session_id,
     # never shared across sessions — safe by default for hosted/team use.
     # "shared": non-sensitive prompts are shared globally across sessions
@@ -198,8 +250,8 @@ class PreferenceSettings(BaseModel):
     enabled: bool = False
     # How many lines, and how much prompt they may take. The cost of the
     # feature is exactly this.
-    max_items: int = 4
-    max_chars: int = 400
+    max_items: int = Field(default=4, ge=0)
+    max_chars: int = Field(default=400, ge=0)
 
 
 class TerseOutputSettings(BaseModel):
@@ -216,6 +268,18 @@ class TerseOutputSettings(BaseModel):
     # other, which docs/comparisons.md already warns about for running any
     # other brevity prompt alongside this layer.
     style: Literal["terse", "minimal"] = "terse"
+    # Leave the instruction out of requests whose output limit is below
+    # this. It costs its own length in input on every request and can only
+    # save output; a reply capped at a few hundred tokens has little to
+    # save, so on short exchanges it was a net cost.
+    min_max_tokens: int = Field(default=512, ge=0)
+    # ...and out of conversations shorter than this many tokens. Measured on
+    # a six-turn chat, the instruction was the proxy's ENTIRE overhead: +22%
+    # input with it, +0% without. Its saving is in output, which no local
+    # measurement can see, so on a conversation this small it is left out
+    # and the request goes upstream exactly as the client sent it. Past
+    # this size it is a few percent of the request. 0 = always add it.
+    min_conversation_tokens: int = Field(default=1500, ge=0)
 
 
 class PrivacySettings(BaseModel):
@@ -226,7 +290,78 @@ class PrivacySettings(BaseModel):
     # Hosts a local_only process may still reach: your own gateway or
     # inference server. Loopback is always allowed. An HTTP proxy must be
     # listed to be reachable, and then so is everything behind it.
-    allowed_hosts: List[str] = Field(default_factory=list)
+    allowed_hosts: list[str] = Field(default_factory=list)
+
+
+class SecuritySettings(BaseModel):
+    """What the proxy changes or refuses on the way in.
+
+    Each of these edits or blocks a request the caller believes went out
+    as written, so each has to be something an operator can see and turn
+    off. Until these existed, redaction and the injection filter were
+    unconditional.
+    """
+    # Replace recognisable credentials with [REDACTED] before a message
+    # reaches the provider, the graph or a checkpoint.
+    redact_secrets: bool = True
+    # Email addresses. On by default as it always was; turn it off when the
+    # addresses ARE the work (a mail merge, a contacts migration).
+    redact_emails: bool = True
+    # Card numbers (Luhn-checked) and US SSNs. Off by default: a digit run
+    # that passes a checksum is not always a card.
+    redact_pii: bool = False
+    # The keyword denylist in security/middleware.py.
+    #   block — refuse the request with a 400 (the previous behaviour)
+    #   log   — let it through and log the match
+    #   off   — do not scan
+    # It is a speed bump against copy-pasted jailbreaks, not a boundary;
+    # see that module's docstring before relying on it.
+    injection_filter: Literal["block", "log", "off"] = "block"
+    # Hosts this server answers to, by Host header. Empty (the default):
+    # localhost only when no api_key is set — which blocks DNS-rebinding
+    # pages from reading memory through the visitor's browser — and any
+    # host once a key is required. List the names you reach it by
+    # (e.g. "tokenmizer.internal") to serve them without a key; "*" allows all.
+    trusted_hosts: list[str] = Field(default_factory=list)
+    # Largest request body accepted, in bytes. 32 MiB covers an agent turn
+    # carrying large tool output; beyond it a request is a 413, not a
+    # memory spike.
+    max_request_bytes: int = Field(default=32 * 1024 * 1024, ge=1024)
+
+
+class RetentionSettings(BaseModel):
+    """How long a session nobody has touched is kept.
+
+    0 keeps everything forever, which is what happened before there was a
+    setting: no session was ever deleted, by anything. `DELETE
+    /api/session/{id}` removes one on request whatever this is set to.
+    """
+    session_ttl_days: float = Field(default=0, ge=0)
+
+
+class FileIntelligenceSettings(BaseModel):
+    """Layer 0: large pasted files in OLDER turns are replaced by a digest.
+
+    The turn being asked about is never digested — the question is about
+    exactly that content.
+    """
+    enabled: bool = True
+    token_budget_per_file: int = Field(default=600, ge=50)
+    # Also digest the turn being asked (e.g. a pasted 5 MB CSV). Off: a
+    # digest is a sample, and a question about the exact content — "which
+    # line is wrong", "sum this column" — cannot be answered from one.
+    digest_current_turn: bool = False
+
+
+class RateLimitSettings(BaseModel):
+    """Per-client request budget. These were constants in api/app.py."""
+    enabled: bool = True
+    # Per client address, and on localhost the agent, the dashboard and the
+    # MCP server all share one address. At 60/min (burst 10) a busy agent
+    # loop or parallel sub-agents got 429 from the proxy mid-task; 10/s
+    # still stops a runaway loop from draining the provider budget.
+    requests_per_minute: int = Field(default=600, ge=1)
+    burst: int = Field(default=100, ge=0)
 
 
 class Settings(BaseSettings):
@@ -256,6 +391,16 @@ class Settings(BaseSettings):
 
     default_model: str = "claude-sonnet-4-6"
 
+    # TOKENMIZER_ENV and TOKENMIZER_CONFIG, declared so that writing them
+    # in a .env file works. They were read straight from os.environ and
+    # were not fields, so with extra="forbid" a `.env` line saying
+    # TOKENMIZER_ENV=production — the natural place for it — was an
+    # "extra input" that crashed startup. `env` is honoured from either
+    # source (see get_settings); `config` only from the real environment,
+    # because the file it names has to be found before .env is read.
+    env: str = ""
+    config: str = ""
+
     # Client model alias -> the model actually sent to the provider. This
     # is what the never-implemented `routing` block was reached for: a
     # client hard-codes "gpt-4" or an agent framework pins a name you do
@@ -284,6 +429,22 @@ class Settings(BaseSettings):
     cohere_api_key: str = ""
     openrouter_api_key: str = ""
 
+    # Where the provider lives, when it is not the vendor's own endpoint.
+    #
+    # openai_base_url points the `openai` provider at anything that speaks
+    # its API: Azure OpenAI, LiteLLM, vLLM, LM Studio, a corporate gateway.
+    # ollama_base_url matters the moment the proxy runs in a container,
+    # where "localhost" is the container and not the machine Ollama is on
+    # (use http://host.docker.internal:11434 there). Empty keeps each
+    # adapter's default.
+    openai_base_url: str = ""
+    ollama_base_url: str = ""
+    # Context window, in tokens, requested from Ollama for every call, chat
+    # and extraction. Ollama's default is small (2,048 or 4,096 depending on
+    # the version) and a longer prompt loses its START silently — the system
+    # prompt and the oldest turns. 0 keeps Ollama's default.
+    ollama_num_ctx: int = Field(default=8192, ge=0)
+
     # Where the state that is NOT the graph lives — today, the rate
     # limiter's token buckets.
     #
@@ -311,10 +472,22 @@ class Settings(BaseSettings):
     # deployment is single-tenant: every caller shares one principal and
     # therefore one session namespace — which is the honest description
     # of what a single shared api_key has always meant.
-    api_keys: List[str] = []
+    api_keys: list[str] = []
+    # Optional stable names for keys: {"<key>": "team-a"}. A session belongs
+    # to the principal that created it, and the principal was a hash of the
+    # key, so rotating a key orphaned every session made with it. A named
+    # key's principal is its name: give the new key the old key's name and
+    # its sessions follow. At startup, sessions owned by a named key's hash
+    # are moved to the name, so naming an existing key keeps its sessions.
+    api_key_names: dict[str, str] = Field(default_factory=dict)
+    # Price per 1K tokens, (input, output) in USD, for the cost estimates in
+    # /api/stats. Matched as a substring of the MODEL name, longest first,
+    # then of the provider name. Built-in figures are rough defaults per
+    # provider and are labelled as estimates; put your contract prices here.
+    pricing: dict[str, list[float]] = Field(default_factory=dict)
 
     # CORS
-    cors_origins: List[str] = ["http://localhost:3000", "http://localhost:8000"]
+    cors_origins: list[str] = ["http://localhost:3000", "http://localhost:8000"]
 
     # Rate limiting: trust X-Forwarded-For?
     #
@@ -330,7 +503,7 @@ class Settings(BaseSettings):
     # How many right-hand entries of X-Forwarded-For are your own proxies.
     # With one load balancer this is 1: the last entry is what your LB
     # appended, and the entry before it is the real client.
-    trusted_proxy_hops: int = 1
+    trusted_proxy_hops: int = Field(default=1, ge=0)
 
     # Sub-configs
     compression: CompressionSettings = Field(default_factory=CompressionSettings)
@@ -342,6 +515,10 @@ class Settings(BaseSettings):
     preferences: PreferenceSettings = Field(default_factory=PreferenceSettings)
     terse_output: TerseOutputSettings = Field(default_factory=TerseOutputSettings)
     privacy: PrivacySettings = Field(default_factory=PrivacySettings)
+    security: SecuritySettings = Field(default_factory=SecuritySettings)
+    file_intelligence: FileIntelligenceSettings = Field(default_factory=FileIntelligenceSettings)
+    rate_limit: RateLimitSettings = Field(default_factory=RateLimitSettings)
+    retention: RetentionSettings = Field(default_factory=RetentionSettings)
 
     # How long an upstream provider call may hang before it is
     # abandoned. Every vendor SDK used by providers/providers.py
@@ -352,7 +529,7 @@ class Settings(BaseSettings):
     # matches what the Ollama adapter already used before this was a
     # setting. 0 or less restores each SDK's own default, for anyone who
     # genuinely wants to wait.
-    request_timeout: float = 120.0
+    request_timeout: float = Field(default=120.0, gt=0)
 
     # Server
     # Was "0.0.0.0" (all interfaces) — the CLI's `serve` command didn't
@@ -361,7 +538,7 @@ class Settings(BaseSettings):
     # safe default; the documented Docker deployment path is unaffected
     # since the Dockerfile always passes --host 0.0.0.0 explicitly.
     proxy_host: str = "127.0.0.1"
-    proxy_port: int = 8000
+    proxy_port: int = Field(default=8000, ge=1, le=65535)
 
     def get_api_key_for_provider(self, provider: str) -> str:
         mapping = {
@@ -380,7 +557,7 @@ class Settings(BaseSettings):
         return mapping.get(provider, "")
 
     @classmethod
-    def from_yaml(cls, path: str) -> "Settings":
+    def from_yaml(cls, path: str) -> Settings:
         """Load settings from YAML, with environment variables taking
         precedence over the file — the behaviour tokenmizer.yaml's own
         header has always promised ("Environment variables always
@@ -411,6 +588,27 @@ _ENV_PREFIX = "TOKENMIZER_"
 _ENV_NESTED_DELIM = "__"
 
 
+def _environment_names() -> set:
+    """Upper-cased names of every variable the env source will read: the
+    process environment AND the `.env` file. pydantic-settings matches
+    names case-insensitively and reads `.env` too, so checking only
+    `os.environ` as typed let a `.env` value or a lower-case variable
+    lose to the YAML file it is documented to override."""
+    import os
+    names = {k.upper() for k in os.environ}
+    try:
+        with open(".env", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.lower().startswith("export "):
+                    line = line[7:].lstrip()
+                if line and not line.startswith("#") and "=" in line:
+                    names.add(line.split("=", 1)[0].strip().upper())
+    except OSError:
+        pass
+    return names
+
+
 def _strip_env_overridden(data: dict, _prefix: str = _ENV_PREFIX) -> dict:
     """Remove YAML keys that an environment variable also sets, so the env
     value wins. Mirrors the env_prefix / env_nested_delimiter scheme
@@ -423,11 +621,11 @@ def _strip_env_overridden(data: dict, _prefix: str = _ENV_PREFIX) -> dict:
     set. Nested dicts are pruned per-key rather than wholesale, so
     setting one nested env var does not discard its YAML siblings.
     """
-    import os
     out: dict = {}
+    env_names = _environment_names()
     for key, value in data.items():
         env_name = f"{_prefix}{key}".upper()
-        if env_name in os.environ:
+        if env_name in env_names:
             continue  # env sets this outright — let the env source supply it
         if isinstance(value, dict):
             pruned = _strip_env_overridden(value, f"{env_name}{_ENV_NESTED_DELIM}")
@@ -557,7 +755,10 @@ def get_settings() -> Settings:
         # set api_key at all — no typo, no load error, just a genuine
         # config gap — would otherwise get a perfectly "successful" boot
         # into the same unauthenticated state.
-        if production and not loaded.api_key:
+        # TOKENMIZER_ENV=production written in .env rather than exported.
+        production = production or loaded.env.strip().lower() == "production"
+
+        if production and not (loaded.api_key or any(loaded.api_keys)):
             logger.error(
                 "TOKENMIZER_ENV=production but no api_key is configured — "
                 "refusing to start unauthenticated."

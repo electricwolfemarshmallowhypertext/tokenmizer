@@ -21,7 +21,7 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Optional
+from typing import ClassVar
 
 from tokenmizer.core.tokenizer import count_tokens
 
@@ -191,7 +191,7 @@ class CacheEntry:
 class EmbeddingEngine:
     """Sentence-transformers based embeddings. Falls back to None if not installed."""
 
-    _instance: Optional["EmbeddingEngine"] = None
+    _instance: EmbeddingEngine | None = None
 
     def __init__(self):
         self._model = None
@@ -273,7 +273,7 @@ class EmbeddingEngine:
         return float(np.dot(a, b))
 
     @classmethod
-    def get(cls) -> "EmbeddingEngine":
+    def get(cls) -> EmbeddingEngine:
         if cls._instance is None:
             cls._instance = EmbeddingEngine()
         return cls._instance
@@ -440,7 +440,7 @@ class SemanticCache:
     _SWEEP_EVERY = 256
 
     def get(self, prompt: str, session_id: str = "",
-            context: str = "") -> Optional[CacheEntry]:
+            context: str = "") -> CacheEntry | None:
         """
         Look up cache.
         Checks session-scoped key first (using session_id, or "__private__"
@@ -542,23 +542,28 @@ class SemanticCache:
         return None
 
     # Patterns that indicate session-specific content — never cross-session cache
-    _SENSITIVE_PATTERNS = [
+    _SENSITIVE_PATTERNS: ClassVar[list[re.Pattern]] = [
         re.compile(r'sk-ant-|sk-proj-|sk-[A-Za-z0-9]{20,}|ghp_|AIza|Bearer\s', re.I),
         re.compile(r'\b(my|our)\s+(name|email|password|key|secret|token|api[_\s]key)\b', re.I),
         re.compile(r'(?:DATABASE_URL|REDIS_URL|MONGO_URL|postgres://|mysql://|redis://)', re.I),
-        re.compile(r'[A-Z_]{4,}\s*=\s*\S{4,}'),
-        re.compile(r'\b(project|company|client|internal|private)\b.*?\b(config|secret|key|token)\b', re.I | re.S),
+        # Starts only at the head of a capitalised run; see preferences.py.
+        re.compile(r'(?<![A-Z_])[A-Z_]{4,}\s*=\s*\S{4,}'),
     ]
+    # "<owner word> ... <secret word>", checked as two linear searches. As one
+    # `A.*?B` pattern under re.S, every A with no B after it scanned to the
+    # end of the prompt: quadratic in the number of A words.
+    _OWNER_WORD = re.compile(r'\b(?:project|company|client|internal|private)\b', re.I)
+    _SECRET_WORD = re.compile(r'\b(?:config|secret|key|token)\b', re.I)
 
     def _is_session_sensitive(self, prompt: str) -> bool:
         """True if prompt contains session-specific content — never share cross-session."""
-        for pat in self._SENSITIVE_PATTERNS:
-            if pat.search(prompt):
-                return True
-        # Long prompts with code/data are likely session-specific
-        if len(prompt) > 800 and ("\n" in prompt or "```" in prompt):
+        if any(pat.search(prompt) for pat in self._SENSITIVE_PATTERNS):
             return True
-        return False
+        owner = self._OWNER_WORD.search(prompt)
+        if owner and self._SECRET_WORD.search(prompt, owner.end()):
+            return True
+        # Long prompts with code/data are likely session-specific
+        return len(prompt) > 800 and ("\n" in prompt or "```" in prompt)
 
     def set(
         self,
@@ -635,7 +640,11 @@ class SemanticCache:
         # byte budget rather than a fraction over it.
         incoming = nbytes + (self._EMBEDDING_BYTES
                              if self._embedder.available else 0)
-        while len(self._exact) >= self.max_size:
+        # `self._exact and`: with max_size < 1 the bound can never be met,
+        # and evicting from an empty cache spun this loop forever.
+        if self.max_size < 1:
+            return
+        while self._exact and len(self._exact) >= self.max_size:
             self._evict_lru()
         while self._exact and self._bytes + incoming > self.max_bytes:
             self._evict_lru()
@@ -693,6 +702,13 @@ class SemanticCache:
                 removed += 1
         return removed
 
+    def invalidate_session(self, session_id: str) -> int:
+        """Drop every entry scoped to `session_id`. Returns how many."""
+        keys = [k for k, e in self._exact.items() if e.scope == session_id]
+        for k in keys:
+            self._drop(k)
+        return len(keys)
+
     def clear(self) -> None:
         self._exact.clear()
         self._embeddings.clear()
@@ -704,7 +720,7 @@ class SemanticCache:
         return {
             "entries": len(self._exact),
             "max_size": self.max_size,
-            "utilization_pct": round(len(self._exact) / self.max_size * 100, 1),
+            "utilization_pct": round(len(self._exact) / max(1, self.max_size) * 100, 1),
             # What the entry count does not tell an operator: how much
             # memory this is. A cache at 12% of its entry cap can be at
             # 100% of its byte cap, and only one of those two numbers
