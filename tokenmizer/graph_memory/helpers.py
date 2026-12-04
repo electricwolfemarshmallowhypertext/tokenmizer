@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 
 
 def _extract_evidence_from_text(text: str) -> str:
@@ -82,6 +83,90 @@ def _content_to_text(content) -> str:
     if isinstance(content, dict):
         return str(content.get("text", content.get("content", "")))
     return str(content)
+
+
+_ANT_TEST = re.compile(r"ant[ \t]+test\.[\w.-]{1,80}")
+_TOOL_EXIT = re.compile(r"<returncode>(-?\d{1,10})</returncode>")
+_ANT_JUNIT_FAILURE = re.compile(
+    r"^[ \t]*\[junit\][ \t]+(?:class[ \t]+)?[\w.]*(?:Error|Exception):[ \t]+([^\r\n]{1,240})",
+    re.MULTILINE,
+)
+
+
+@dataclass(frozen=True)
+class AntCheckResult:
+    command: str
+    blocker: str | None
+    diagnostic: str = ""
+
+
+def ant_check_result(messages: list[dict], index: int) -> AntCheckResult | None:
+    """Return the matched Ant check and its blocker, or None as blocker for a pass."""
+    result = messages[index]
+    call_id = result.get("tool_call_id")
+    if result.get("role") != "tool" or not call_id:
+        return None
+    output = _content_to_text(result.get("content")).lstrip()
+    status = _TOOL_EXIT.match(output)
+    if status is None:
+        return None
+    diagnostic = ""
+    if status[1] == "0":
+        if not re.search(r"^BUILD SUCCESSFUL[ \t]*\r?$", output, re.MULTILINE):
+            return None
+        blocker = None
+    else:
+        failure = _ANT_JUNIT_FAILURE.search(output)
+        if failure is None or not re.search(r"^BUILD FAILED[ \t]*\r?$", output, re.MULTILINE):
+            return None
+        reason, separator, _ = failure[1].strip().partition(". ")
+        blocker = reason + ("." if separator else "")
+        diagnostic = failure[0]
+
+    # Sibling tool results can come between a call and this receipt.
+    for previous in range(index - 1, -1, -1):
+        message = messages[previous]
+        if message.get("role") == "tool":
+            continue
+        if message.get("role") != "assistant":
+            return None
+        for call in message.get("tool_calls") or ():
+            if not isinstance(call, dict) or call.get("id") != call_id:
+                continue
+            function = call.get("function")
+            if not isinstance(function, dict) or function.get("name") not in {"execute_bash", "bash", "shell"}:
+                return None
+            args = function.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except (ValueError, RecursionError):
+                    return None
+            command = args.get("command") if isinstance(args, dict) else None
+            if isinstance(command, str) and _ANT_TEST.fullmatch(command.strip()):
+                return AntCheckResult(" ".join(command.split()), blocker, diagnostic)
+        return None
+    return None
+
+
+def without_ant_diagnostic(message: dict, check: AntCheckResult | None) -> dict:
+    """Hide only the receipt line already owned by a tracked Ant check."""
+    if check is None or not check.diagnostic:
+        return message
+
+    def clean(block):
+        if isinstance(block, str):
+            return block.replace(check.diagnostic, "")
+        if isinstance(block, dict):
+            return {
+                key: value.replace(check.diagnostic, "")
+                if key in {"text", "content"} and isinstance(value, str) else value
+                for key, value in block.items()
+            }
+        return block
+
+    content = message.get("content")
+    return {**message, "content": [clean(block) for block in content] if isinstance(content, list) else clean(content)}
 
 
 def _infer_trigger(old_label: str, new_label: str, new_summary: str) -> str:

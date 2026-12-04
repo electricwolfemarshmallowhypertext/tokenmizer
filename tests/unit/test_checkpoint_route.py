@@ -91,6 +91,83 @@ def test_transcript_is_redacted_before_it_reaches_the_graph(client):
     assert "sk-ant-api03-abcdefghij" not in dumped
 
 
+def _ant_run(call_id, command, receipt):
+    import json
+
+    return [
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": call_id, "type": "function", "function": {
+                "name": "execute_bash", "arguments": json.dumps({"command": command}),
+            },
+        }]},
+        {"role": "tool", "tool_call_id": call_id, "content": receipt},
+    ]
+
+
+def test_checkpoint_resume_keeps_blocked_ant_check_until_that_check_passes(client, monkeypatch, tmp_path):
+    from tokenmizer.checkpoints.manager import CheckpointManager
+
+    manager = CheckpointManager(str(tmp_path))
+    monkeypatch.setattr(app_module, "_checkpoint_mgr", manager)
+    session = "ckpt-ant-blocker"
+    command = "ant test.ecj11"
+    send = {"session_id": session}
+    failure = (
+        "<returncode>1</returncode><warning>Long output</warning>"
+        "<output_head>Buildfile: /testbed/build.xml</output_head>"
+        "<elided_chars>1000 characters elided</elided_chars>"
+        "<output_tail>\n    [junit] class junit.framework.AssertionFailedError: "
+        "Forked Java VM exited abnormally. More details follow.\nBUILD FAILED\n</output_tail>"
+    )
+    messages = _ant_run("failed", command, failure)
+    r = client.post("/api/checkpoint", params=send, json={"messages": messages})
+    assert r.status_code == 200, r.text
+    monkeypatch.setattr(app_module, "_checkpoint_mgr", CheckpointManager(str(tmp_path)))
+    app_module._graph_cache.clear()
+
+    text = client.get(f"/api/resume/{session}").json()["resume_context"]
+    blocked = "Run ant test.ecj11 (blocked: Forked Java VM exited abnormally.)"
+    assert blocked in text
+
+    success = "<returncode>0</returncode><output>\nBUILD SUCCESSFUL\n</output>"
+    messages += _ant_run("unrelated-pass", "ant test.javac", success)
+    r = client.post("/api/checkpoint", params=send, json={"messages": messages})
+    assert r.status_code == 200, r.text
+    assert blocked in r.json()["resume_standard"]
+
+    messages += _ant_run("same-check-pass", command, success)
+    r = client.post("/api/checkpoint", params=send, json={"messages": messages})
+    assert r.status_code == 200, r.text
+    assert blocked not in r.json()["resume_standard"]
+    assert "Run ant test.ecj11" in r.json()["resume_standard"]
+    monkeypatch.setattr(app_module, "_checkpoint_mgr", CheckpointManager(str(tmp_path)))
+    app_module._graph_cache.clear()
+    resumed = client.get(f"/api/resume/{session}").json()["resume_context"]
+    assert "Forked Java VM exited abnormally" not in resumed
+
+
+def test_ant_retry_keeps_a_separate_report_of_the_same_failure(client, monkeypatch, tmp_path):
+    from tokenmizer.checkpoints.manager import CheckpointManager
+
+    monkeypatch.setattr(app_module, "_checkpoint_mgr", CheckpointManager(str(tmp_path)))
+    send = {"session_id": "ckpt-ant-unrelated-error"}
+    diagnostic = "[junit] class junit.framework.AssertionFailedError: Forked Java VM exited abnormally."
+    failure = f"<returncode>1</returncode><output>\n{diagnostic}\nBUILD FAILED\n</output>"
+    messages = _ant_run("failed", "ant test.ecj11", failure)
+    # The same message from another command remains independent evidence.
+    messages += _ant_run("other-failure", "java TestRunner", failure)
+    r = client.post("/api/checkpoint", params=send, json={"messages": messages})
+    assert r.status_code == 200, r.text
+
+    success = "<returncode>0</returncode><output>\nBUILD SUCCESSFUL\n</output>"
+    messages += _ant_run("same-check-pass", "ant test.ecj11", success)
+    r = client.post("/api/checkpoint", params=send, json={"messages": messages})
+    assert r.status_code == 200, r.text
+    context = r.json()["resume_standard"]
+    assert "Run ant test.ecj11 (blocked:" not in context
+    assert "Open issues: AssertionFailedError: Forked Java VM exited abnormally" in context
+
+
 def test_no_body_keeps_the_old_behaviour(client):
     r = client.post("/api/checkpoint?session_id=ckpt-empty")
     assert r.status_code == 200, r.text

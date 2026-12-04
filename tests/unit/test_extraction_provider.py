@@ -141,3 +141,47 @@ async def test_llm_extraction_runs_end_to_end(tmp_path, monkeypatch):
 
     assert calls, "the provider was never asked to extract"
     assert any("PostgreSQL" in n.label for n in graph._nodes.values())
+
+
+async def test_background_extraction_keeps_ant_failure_bound_to_its_check(tmp_path, monkeypatch):
+    _configure(monkeypatch, "ollama", "llama3.1:8b")
+    monkeypatch.setattr(app_module.settings.graph_checkpoint, "use_llm_extraction", True)
+    app_module._session_locks.clear()
+    calls = []
+
+    class Reply:
+        text = "{}"
+
+    async def chat(self, **kwargs):
+        calls.append(kwargs)
+        return Reply()
+
+    monkeypatch.setattr(OllamaProvider, "chat", chat)
+    graph = GraphMemory("ant-llm-extract", storage_dir=str(tmp_path))
+
+    # The matching assistant request lies outside the background LLM's window.
+    raw = [{"role": "assistant", "tool_calls": [{
+        "id": "ant", "type": "function", "function": {
+            "name": "execute_bash", "arguments": '{"command":"ant test.ecj11"}',
+        },
+    }]}]
+    raw.extend({"role": "tool", "tool_call_id": f"sibling-{n}", "content": f"Sibling output {n}."}
+               for n in range(3))
+    raw.append({
+        "role": "tool", "tool_call_id": "ant",
+        "content": "<returncode>1</returncode><output>\n"
+                   "[junit] class junit.framework.AssertionFailedError: Forked Java VM exited abnormally.\n"
+                   "RuntimeError: External fixture setup failed.\nBUILD FAILED\n</output>",
+    })
+    await app_module._update_graph(
+        graph.session_id, graph, raw, [dict(m) for m in raw], "llama3.1:8b", {}, "tests",
+    )
+    await asyncio.gather(*list(app_module._background_tasks))
+
+    assert len(calls) == 1
+    prompt = calls[0]["messages"][0]["content"]
+    assert "Forked Java VM exited abnormally" not in prompt
+    assert "RuntimeError: External fixture setup failed" in prompt
+    task = next(node for node in graph._nodes.values() if node.label == "Run ant test.ecj11")
+    assert task.status.value == "pending"
+    assert "Forked Java VM exited abnormally" in task.summary

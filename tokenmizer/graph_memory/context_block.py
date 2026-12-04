@@ -145,7 +145,11 @@ def to_context_block(graph: GraphMemory, token_budget: int = 400) -> str:
     n = len(current_work) // 2
     current_work += open_tasks[n:4] + pending_tasks[n:4]
     if current_work:
-        _add(words["wip"], [t.label for t in current_work], " | ", prio=2)
+        _add(words["wip"], [
+            f"{t.label} (blocked: {t.summary.removeprefix('Blocked: ')})"
+            if t.label.startswith("Run ant ") and t.summary.startswith("Blocked: ") else t.label
+            for t in current_work
+        ], " | ", prio=2)
 
     # ── 4. Recent completed tasks — top 5 by recency+importance ───────────
     done = sorted(

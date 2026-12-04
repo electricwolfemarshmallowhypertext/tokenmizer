@@ -45,7 +45,9 @@ from tokenmizer.graph_memory.helpers import (
     _content_to_text,
     _extract_evidence_from_text,
     _infer_trigger,
+    ant_check_result,
     scrub_surrogates,
+    without_ant_diagnostic,
 )
 from tokenmizer.graph_memory.types import (
     INACTIVE_STATUSES,
@@ -1217,6 +1219,7 @@ class GraphMemory:
                 prior_message = scrub_surrogates(messages[new_idx[0] - 1])
         else:
             new_messages = messages
+            new_idx = list(range(len(messages)))
             hashes = self._history_hashes(messages)
             new_hashes = hashes
         # Lone surrogates would reach node labels and from there SQLite — see
@@ -1234,16 +1237,30 @@ class GraphMemory:
         # later messages that resolve it, in order, either way.
         window_size = 0
 
+        ant_checks = {
+            offset: check
+            for offset, index in enumerate(new_idx)
+            if (check := ant_check_result(messages, index)) is not None
+        }
         if extracted_data is None:
             from tokenmizer.graph_memory.hybrid_extractor import get_hybrid_extractor
             _he = get_hybrid_extractor(self._domain)
-            extracted_data = _he.heuristic_extract(new_messages, window_size=window_size,
+            # The linked pending task owns this receipt's blocker. Keep
+            # other diagnostics in the batch available to normal extraction.
+            extraction_messages = new_messages
+            if ant_checks:
+                extraction_messages = list(new_messages)
+                for offset, check in ant_checks.items():
+                    extraction_messages[offset] = without_ant_diagnostic(new_messages[offset], check)
+            extracted_data = _he.heuristic_extract(extraction_messages, window_size=window_size,
                                                    prior_message=prior_message)
         data = extracted_data if isinstance(extracted_data, dict) \
             else self._extracted_to_dict(extracted_data)
         self._extracting = True
         try:
             self._apply_extracted(data, new_messages)
+            for check in ant_checks.values():
+                self._record_ant_check(check.command, check.blocker)
         finally:
             self._extracting = False
 
@@ -1278,6 +1295,25 @@ class GraphMemory:
                 logger.debug(f"Auto-pruned {pruned} nodes (graph exceeded {self.max_nodes} nodes)")
 
         self._persist()
+
+    def _record_ant_check(self, command: str, blocker: str | None) -> None:
+        label = f"Run {command}"
+        node = self._nodes.get(self._node_id(NodeType.TASK.value, self._normalize_label(label)))
+        if blocker is None:
+            if node and node.label == label and node.summary.startswith("Blocked: "):
+                self.add_node(NodeType.TASK, label, NodeStatus.COMPLETED)
+                node.summary = ""
+            return
+        if node is not None and node.label != label:
+            return
+        summary = f"Blocked: {blocker}"
+        node_id = self.add_node(NodeType.TASK, label, NodeStatus.PENDING, summary=summary, importance=0.8)
+        if node_id:
+            from tokenmizer.security.redaction import redact_node
+
+            check = self._nodes[node_id]
+            check.status = NodeStatus.PENDING
+            check.summary = redact_node(label, summary)[1][:300]
 
     def _build_file_index(self) -> dict[str, list[str]]:
         index: dict[str, list[str]] = {}

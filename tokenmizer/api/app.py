@@ -1330,17 +1330,17 @@ async def _update_graph(
     if settings.graph_checkpoint.use_llm_extraction:
         cheap = _get_extraction_provider()
         if cheap is not None:
-            recent = raw_messages[-4:] if len(raw_messages) >= 4 else raw_messages
-            new_msgs = [m for m in recent
-                        if graph._msg_hash(m) not in graph._processed_hashes]
-            if new_msgs:
+            recent = range(max(0, len(raw_messages) - 4), len(raw_messages))
+            new_indices = [i for i in recent
+                           if graph._msg_hash(raw_messages[i]) not in graph._processed_hashes]
+            if new_indices:
                 await _extract_heuristic(graph, raw_messages)
                 _lock_ref = _get_session_lock(session_id)
 
                 _started = [False]
 
                 async def _background_extract(
-                    _g=graph, _msgs=new_msgs, _all=raw_messages,
+                    _g=graph, _indices=new_indices, _all=raw_messages,
                     _cheap=cheap, _lock=_lock_ref, _sid=session_id,
                 ):
                     global _extraction_pending
@@ -1363,11 +1363,15 @@ async def _update_graph(
                                 _EXTRACTION_MAX_CONCURRENT,
                             )
                             return
-                        await _run_extraction(_g, _msgs, _all, _cheap, _lock, _sid)
+                        await _run_extraction(_g, _indices, _all, _cheap, _lock, _sid)
 
-                async def _run_extraction(_g, _msgs, _all, _cheap, _lock, _sid):
+                async def _run_extraction(_g, _indices, _all, _cheap, _lock, _sid):
                     async with _lock:
                         try:
+                            from tokenmizer.graph_memory.helpers import (
+                                ant_check_result,
+                                without_ant_diagnostic,
+                            )
                             from tokenmizer.graph_memory.hybrid_extractor import HybridExtractor
                             from tokenmizer.graph_memory.llm_extraction import (
                                 extraction_fn,
@@ -1380,7 +1384,11 @@ async def _update_graph(
                             ext = HybridExtractor(
                                 max_output_tokens=settings.graph_checkpoint.extraction_max_tokens
                             )
-                            extracted = await ext.extract(_msgs, provider_fn=_pfn)
+                            extraction_messages = [
+                                without_ant_diagnostic(_all[i], ant_check_result(_all, i))
+                                for i in _indices
+                            ]
+                            extracted = await ext.extract(extraction_messages, provider_fn=_pfn)
                             # Also off the loop: incremental=False
                             # re-walks every message, so this is the
                             # heavier pass of the two.
