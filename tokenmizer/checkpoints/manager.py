@@ -540,15 +540,27 @@ class CheckpointManager:
             logger.error(f"Checkpoint list query failed for session {session_id}: {e}")
             return []
 
-    def get_latest_diff(self, session_id: str) -> dict | None:
-        """Compare the two latest durable snapshots for this session."""
+    def get_latest_diff(self, session_id: str, *, from_checkpoint_id: str | None = None) -> dict | None:
+        """Compare the latest durable snapshot with an earlier one in the same session."""
         conn = self._db_connect()
         try:
-            rows = conn.execute(
-                """SELECT checkpoint_id, data_json FROM checkpoints
-                   WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 2""",
-                (session_id,),
-            ).fetchall()
+            if from_checkpoint_id is None:
+                rows = conn.execute(
+                    """SELECT checkpoint_id, data_json FROM checkpoints
+                       WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 2""",
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT checkpoint_id, data_json FROM checkpoints
+                       WHERE rowid IN (
+                           (SELECT rowid FROM checkpoints WHERE session_id=?
+                            ORDER BY created_at DESC, rowid DESC LIMIT 1),
+                           (SELECT rowid FROM checkpoints WHERE session_id=? AND checkpoint_id=?)
+                       )
+                       ORDER BY created_at DESC, rowid DESC""",
+                    (session_id, session_id, from_checkpoint_id),
+                ).fetchall()
         finally:
             conn.close()
         if len(rows) < 2:

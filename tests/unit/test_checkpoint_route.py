@@ -103,11 +103,12 @@ def test_malformed_messages_is_a_422(client):
     assert r.status_code == 422
 
 
-def test_checkpoint_diff_uses_latest_saved_pair_after_manager_restart(client, monkeypatch, tmp_path):
+@pytest.mark.parametrize("use_first_checkpoint", [False, True], ids=["latest-pair", "chosen-checkpoint"])
+def test_checkpoint_diff_compares_saved_snapshots_after_restart(client, monkeypatch, tmp_path, use_first_checkpoint):
     manager = CheckpointManager(str(tmp_path))
     graph = GraphMemory("ckpt-diff", storage_dir=str(tmp_path))
     task_id = graph.add_node(NodeType.TASK, "Verify the checkout flow", NodeStatus.PENDING)
-    manager.create(graph.session_id, [], graph, context_pct=0, trigger="manual")
+    first = manager.create(graph.session_id, [], graph, context_pct=0, trigger="manual")
     removed_id = graph.add_node(NodeType.FILE, "src/old_checkout.py")
     before = manager.create(graph.session_id, [], graph, context_pct=0, trigger="manual")
 
@@ -119,13 +120,16 @@ def test_checkpoint_diff_uses_latest_saved_pair_after_manager_restart(client, mo
     after = manager.create(graph.session_id, [], graph, context_pct=0, trigger="manual")
     monkeypatch.setattr(app_module, "_checkpoint_mgr", CheckpointManager(str(tmp_path)))
 
-    r = client.get("/api/checkpoints/ckpt-diff/diff")
+    params = {"from_checkpoint_id": first.checkpoint_id} if use_first_checkpoint else {}
+    r = client.get("/api/checkpoints/ckpt-diff/diff", params=params)
     assert r.status_code == 200, r.text
     diff = r.json()
-    assert diff["from_checkpoint_id"] == before.checkpoint_id
+    expected_from = first if use_first_checkpoint else before
+    assert diff["from_checkpoint_id"] == expected_from.checkpoint_id
     assert diff["to_checkpoint_id"] == after.checkpoint_id
     assert [(node["id"], node["label"]) for node in diff["added"]] == [(added_id, "src/new_checkout.py")]
-    assert [(node["id"], node["label"]) for node in diff["removed"]] == [(removed_id, "src/old_checkout.py")]
+    expected_removed = [] if use_first_checkpoint else [(removed_id, "src/old_checkout.py")]
+    assert [(node["id"], node["label"]) for node in diff["removed"]] == expected_removed
     assert diff["status_changed"] == [
         {"id": task_id, "label": "Verify the checkout flow", "from": "pending", "to": "completed"},
     ]
@@ -156,3 +160,27 @@ def test_checkpoint_diff_requires_the_session_owner(client, monkeypatch, tmp_pat
     response = client.get(path, headers=owner)
     assert response.status_code == 200, response.text
     assert all(response.json()[key] == [] for key in ("added", "removed", "status_changed"))
+
+
+def test_checkpoint_diff_requires_an_earlier_checkpoint_in_the_same_session(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_module, "_checkpoint_mgr", CheckpointManager(str(tmp_path)))
+    monkeypatch.setattr(app_module.settings, "api_keys", ["owner-test-key", "other-test-key"])
+    owner = {"X-API-Key": "owner-test-key"}
+    latest_ids = {}
+    for session, headers in (
+        ("ckpt-diff-owned", owner),
+        ("ckpt-diff-owned", owner),
+        ("ckpt-diff-other", {"X-API-Key": "other-test-key"}),
+    ):
+        result = client.post("/api/checkpoint", params={"session_id": session}, headers=headers)
+        assert result.status_code == 200, result.text
+        latest_ids[session] = result.json()["checkpoint_id"]
+
+    for checkpoint_id in ("missing-checkpoint", latest_ids["ckpt-diff-other"], latest_ids["ckpt-diff-owned"]):
+        response = client.get(
+            "/api/checkpoints/ckpt-diff-owned/diff",
+            params={"from_checkpoint_id": checkpoint_id},
+            headers=owner,
+        )
+        assert response.status_code == 404, response.text
+        assert response.json()["detail"] == "No earlier checkpoint with that ID exists in this session."
