@@ -76,3 +76,19 @@ def test_hook_returns_actual_blocker_until_same_check_passes(workspace, tmp_path
     context = verification_context(workspace, store)
     assert "Blocked:" not in context
     assert "Previously passed:" in context
+
+
+@pytest.mark.parametrize("form", ["separate", "equals"])
+def test_secret_arguments_and_echoed_failures_stay_out_of_receipts(workspace, tmp_path, form):
+    store = tmp_path / "receipts.db"
+    credential = "demo-credential-46af19"
+    script = "import sys; sys.exit('Authentication failed for ' + sys.argv[-1].split('=', 1)[-1])"
+    flags = ["--api-key", credential] if form == "separate" else [f"--api-key={credential}"]
+    command = [sys.executable, "-c", script, *flags]
+
+    assert run_verification(command, reuse=False, inputs=[], cwd=workspace, store=store) == 1
+    context = verification_context(workspace, store)
+    assert "Authentication failed for [REDACTED]" in context
+    assert "--api-key" in context
+    assert credential not in context
+    assert credential.encode() not in store.read_bytes()

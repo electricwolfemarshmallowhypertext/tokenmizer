@@ -17,7 +17,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from tokenmizer.security.redaction import redact
+from tokenmizer.security.redaction import command_secret_values, redact
 
 _CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]")
 _SCHEMA = """
@@ -97,12 +97,17 @@ def _fingerprint(
     return digest.hexdigest()
 
 
-def _display(text: str) -> str:
-    return redact(_CONTROL.sub("", text)).strip()
+def _display(text: str, secrets: tuple[str, ...]) -> str:
+    text = _CONTROL.sub("", text)
+    for value in secrets:
+        value = _CONTROL.sub("", value)
+        if value:
+            text = text.replace(value, "[REDACTED]")
+    return redact(text)
 
 
 def _failure_excerpt(output: deque[str]) -> str:
-    lines = [_display(line) for line in output]
+    lines = list(output)
     diagnostic = [
         line for line in lines
         if re.search(r"\b(?:failed|error|exception|cannot|could not|not found|crashed|abnormally)\b",
@@ -124,7 +129,9 @@ def run_verification(
     env = dict(os.environ)
     source = _source(cwd)
     before = _fingerprint(source, executable, resolved_inputs, env) if executable else None
-    command = _display(subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv))
+    secrets = command_secret_values(argv)
+    safe_argv = [_display(arg, secrets) for arg in argv]
+    command = subprocess.list2cmdline(safe_argv) if os.name == "nt" else shlex.join(safe_argv)
     if reuse and before is not None:
         with _database(store) as db:
             cached = db.execute(
@@ -138,7 +145,7 @@ def run_verification(
 
     tail: deque[str] = deque(maxlen=50)
     if executable is None:
-        tail.append(f"Executable not found on PATH: {argv[0]}")
+        tail.append(_display(f"Executable not found on PATH: {argv[0]}", secrets))
         print(tail[-1], file=sys.stderr)
         exit_code = 127
     else:
@@ -150,7 +157,7 @@ def run_verification(
             assert process.stdout is not None
             for line in process.stdout:
                 print(line, end="", flush=True)
-                tail.append(line[-1500:])
+                tail.append(_display(line, secrets).strip()[-1500:])
             exit_code = process.wait()
         if exit_code < 0:
             exit_code = 128 - exit_code
