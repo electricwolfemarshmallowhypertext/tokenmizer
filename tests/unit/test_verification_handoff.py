@@ -1,0 +1,78 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from tokenmizer.cli import app
+from tokenmizer.verification import run_verification, verification_context
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    root.mkdir()
+    source = root / "source.txt"
+    source.write_text("initial\n", encoding="utf-8")
+    for args in (
+        ["init", "-q"], ["add", "source.txt"],
+        ["-c", "user.name=Tester", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"],
+    ):
+        subprocess.run(["git", *args], cwd=root, check=True)
+    return root
+
+
+def test_pass_reuse_checks_real_inputs(workspace, tmp_path, monkeypatch, capsys):
+    store = tmp_path / "receipts.db"
+    external = tmp_path / "toolchain.txt"
+    external.write_text("first", encoding="utf-8")
+    command = [sys.executable, "-c", "print('ran the check')"]
+    options = {"reuse": True, "inputs": [external], "cwd": workspace, "store": store}
+    assert run_verification(command, **options) == 0
+    assert "ran the check\n" in capsys.readouterr().out
+    assert run_verification(command, **options) == 0
+    assert "reused a verified pass" in capsys.readouterr().out
+
+    for change in (
+        lambda: (workspace / "source.txt").write_text("changed\n", encoding="utf-8"),
+        lambda: external.write_text("second", encoding="utf-8"),
+        lambda: monkeypatch.setenv("TEST_TOOLCHAIN_FLAG", "changed"),
+    ):
+        change()
+        assert run_verification(command, **options) == 0
+        assert capsys.readouterr().out == "ran the check\n"
+
+
+@pytest.mark.parametrize("source", ["startup", "compact"])
+def test_hook_returns_actual_blocker_until_same_check_passes(workspace, tmp_path, source):
+    store = tmp_path / "receipts.db"
+    blocker = tmp_path / "blocker"
+    blocker.write_text("present", encoding="utf-8")
+    script = (
+        "import pathlib, sys\n"
+        "if pathlib.Path(sys.argv[1]).exists():\n"
+        "    sys.exit('Compiler failed: missing JVM helper')\n"
+    )
+    command = [sys.executable, "-c", script, str(blocker)]
+    options = {"reuse": True, "inputs": [], "cwd": workspace, "store": store}
+    assert run_verification(command, **options) == 1
+
+    payload = {"hook_event_name": "SessionStart", "source": source, "cwd": str(workspace)}
+    result = CliRunner().invoke(
+        app, ["verification-context", "--claude-hook", "--store", str(store)],
+        input=json.dumps(payload),
+    )
+    assert result.exit_code == 0, result.output
+    context = json.loads(result.output)["hookSpecificOutput"]["additionalContext"]
+    assert "Blocked:" in context and "Compiler failed: missing JVM helper" in context
+    assert verification_context(tmp_path, store) == ""
+
+    blocker.unlink()
+    assert run_verification(command, **options) == 0
+    context = verification_context(workspace, store)
+    assert "Blocked:" not in context
+    assert "Previously passed:" in context
