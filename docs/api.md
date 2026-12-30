@@ -24,15 +24,14 @@ Every HTTP endpoint, every CLI command, and the MCP tools. The endpoint table is
 | `/api/decision/invalidate` | POST | Mark decision as invalid |
 | `/api/sessions` | GET | The caller's sessions with node counts, last activity and a link to each graph page. Scoped by ownership: one API key never sees another's sessions |
 | `/api/session/{session_id}` | DELETE | Delete everything stored for the session: graph, cold storage, transitions, checkpoints, archived turns, cached answers and the ownership record. Owner only (anyone else gets 404). Analytics keep the request counts with the session id cleared. `tokenmizer forget <session>` calls it |
-| `/api/session/{session_id}/export` | GET | Export the owner's live graph and decision history as versioned JSON. Includes node status and relationships. Excludes archived transcripts, pruned nodes, checkpoint snapshots, and cached responses. |
-| `/api/sessions/import` | POST | Send the exported JSON as the request body. Returns 201 with a new session ID owned by the caller. Use that ID with `/api/resume/{id}`. |
 | `/api/session/{session_id}/archive` | GET | Turns windowing stopped sending, kept verbatim. `?q=` returns the best matches; without it, only the count |
 | `/api/graph/{session_id}/pruned` | GET | Nodes moved to cold storage when the session passed `graph_checkpoint.max_nodes` |
 | `/api/graph/{session_id}/restore` | POST | `?node_id=` puts one pruned node back into the live graph |
 | `/api/graph/{id}` | GET | Session graph stats |
 | `/api/graph/{id}/html` | GET | **Interactive graph page** — nodes grouped and colored by detected community with a toggleable community panel, click-to-inspect node detail, decision-history timeline, supersession arcs, search, fit/zoom/pan, PNG export; an empty graph explains why. Zero external dependencies (works offline) |
 | `/api/graph/{id}/why?q=` | GET | **Reasoning:** causal chain behind a decision (old → new with trigger/reason/evidence) |
-| `/api/graph/{id}/reasoning` | GET | **Reasoning view:** active decisions by topic, recent changes, consistency audit |
+| `/api/graph/{id}/impact?q=&depth=` | GET | Direct connections at depth 1 (default). Depth 2 also returns one path of two typed edges per additional destination from each match. Returns 503 when graph memory cannot be read. |
+| `/api/graph/{id}/reasoning` | GET | **Reasoning view:** active decisions by topic, recent changes, consistency audit with a read-only suggestion to review the newer of two conflicting active decisions. Returns 503 when graph data or decision history cannot be read. |
 | `/api/ontology` | GET | Machine-readable graph ontology (types, relations, status state machine) |
 | `/api/stats` | GET | Token savings analytics. With several `api_keys`, only the caller's own sessions |
 | `/health` | GET | Liveness AND durability. `status` is `degraded`, not `ok`, when a write has failed, a session's stored graph could not be read, storage is not durable, or memory was displaced by corruption recovery; the counters behind it are in the body. No API key required |

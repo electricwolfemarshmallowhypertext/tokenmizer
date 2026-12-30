@@ -30,19 +30,14 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from tokenmizer.api import app as app_module
 from tokenmizer.core.tokenizer import count_tokens
-from tokenmizer.graph_memory.persistence import delete_session_rows
-from tokenmizer.graph_memory.portability import (
-    SessionMemory,
-    export_session_memory,
-    import_session_memory,
-)
 from tokenmizer.security.auth import verify_api_key
 from tokenmizer.security.ownership import (
     DEV_PRINCIPAL,
@@ -356,6 +351,20 @@ async def get_graph_why(session_id: str, q: str):
         return why(graph, q)
 
 
+@router.get("/api/graph/{session_id}/impact", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
+async def get_graph_impact(session_id: str, q: str, depth: int = Query(1, ge=1, le=2)):
+    """Read the links and optional two-hop paths for matching session memory."""
+    from tokenmizer.graph_memory.reasoning import impact_from_state
+    async with _locked_graph(session_id) as graph:
+        if graph._load_failed:
+            raise HTTPException(status_code=503, detail="Session memory could not be read.")
+        # Read a stable copy before running embedding lookup and traversal in a worker.
+        nodes = {node_id: replace(node) for node_id, node in graph._nodes.items() if not node._evicted}
+        edges = [replace(edge) for edge in graph._edges
+                 if edge.source_id in nodes and edge.target_id in nodes]
+    return await asyncio.to_thread(impact_from_state, nodes, edges, q, depth=depth)
+
+
 @router.get("/api/graph/{session_id}/reasoning", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
 async def get_graph_reasoning(session_id: str):
     """Full reasoning view over session memory: active decisions, recent
@@ -363,6 +372,11 @@ async def get_graph_reasoning(session_id: str):
     consistency audit (contradictions, missing/dangling transitions)."""
     from tokenmizer.graph_memory.reasoning import summarize_reasoning
     async with _locked_graph(session_id) as graph:
+        if graph._load_failed:
+            raise HTTPException(status_code=503, detail="Session memory could not be read.")
+        # The portability update tracks a failed transition read separately.
+        if getattr(graph, "_transitions_load_failed", False):
+            raise HTTPException(status_code=503, detail="Session decision history could not be read.")
         return summarize_reasoning(graph)
 
 
@@ -680,45 +694,6 @@ async def delete_session(session_id: str):
     except Exception as e:
         raise _internal_error(f"Deleting session {session_id} failed", e) from e
     return {"session_id": session_id, "deleted": removed}
-
-
-@router.get("/api/session/{session_id}/export", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
-async def export_session(session_id: str) -> SessionMemory:
-    """Export the session's live graph and decision history as JSON."""
-    async with _locked_graph(session_id) as graph:
-        if graph._load_failed:
-            raise HTTPException(status_code=503, detail="Session memory could not be read.")
-        bundle = export_session_memory(graph)
-    if bundle is None:
-        raise HTTPException(status_code=404, detail="No graph memory to export in this session.")
-    return bundle
-
-
-def _save_imported_session(bundle: SessionMemory, principal: str) -> str:
-    session_id = f"import-{uuid.uuid4().hex}"
-    graph = app_module._new_graph(session_id)
-    import_session_memory(graph, bundle)
-    # Publish the session to the caller only after the entire graph is durable.
-    try:
-        if app_module._ownership.claim(session_id, principal) != principal:
-            raise OwnershipUnavailable("Could not claim the imported session.")
-    except OwnershipUnavailable:
-        delete_session_rows(graph._db_path.parent, session_id)
-        raise
-    return session_id
-
-
-@router.post("/api/sessions/import", status_code=201, dependencies=[Depends(verify_api_key), Depends(app_module._check_rate_limit)])
-async def import_session(request: Request, bundle: SessionMemory):
-    """Import a graph into a new session owned by the authenticated caller."""
-    try:
-        session_id = await asyncio.to_thread(_save_imported_session, bundle, request.state.principal)
-    except OwnershipUnavailable as e:
-        logger.error("Session import ownership failed: %s", e)
-        raise HTTPException(status_code=503, detail="Session ownership state unavailable.") from e
-    except Exception as e:
-        raise _internal_error("Session import failed", e) from e
-    return {"session_id": session_id}
 
 
 @router.get("/api/session/{session_id}/archive", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
